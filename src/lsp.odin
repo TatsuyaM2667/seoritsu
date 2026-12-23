@@ -53,6 +53,7 @@ Completion_Item :: struct {
 // ---------------------------------------------------------------------------
 
 lsp_for :: proc(b: ^Buffer) -> ^Server {
+	if project_root == "" do return nil
 	if b.lang == nil || len(b.lang.servers) == 0 do return nil
 	// shortcut: only the language's first server is used (Zed can run several per language)
 	name := b.lang.servers[0]
@@ -65,34 +66,54 @@ lsp_for :: proc(b: ^Buffer) -> ^Server {
 	return s
 }
 
-@(private = "file")
-spawn_server :: proc(name: string, cmd: Server_Cmd) -> ^Server {
+// Starts a program with pipes on its stdin and stdout (non-blocking to read).
+// cli: stderr goes to the same pipe, and it gets a process group of its own to stop it with its children.
+spawn_piped :: proc(args: []string, dir: string, env: [][2]string = nil, cli := false) -> (pid: posix.pid_t, in_fd, out_fd: posix.FD, ok: bool) {
 	to_child, from_child: [2]posix.FD
-	if posix.pipe(&to_child) != .OK do return nil
-	if posix.pipe(&from_child) != .OK do return nil
-	argv := make([]cstring, len(cmd.argv) + 1)
-	for a, i in cmd.argv do argv[i] = strings.clone_to_cstring(a)
-	cwd := strings.clone_to_cstring(project_root)
-	pid := posix.fork()
+	if posix.pipe(&to_child) != .OK do return
+	if posix.pipe(&from_child) != .OK {
+		posix.close(to_child[0])
+		posix.close(to_child[1])
+		return
+	}
+	argv := make([]cstring, len(args) + 1, context.temp_allocator)
+	for a, i in args do argv[i] = strings.clone_to_cstring(a, context.temp_allocator)
+	vars := make([][2]cstring, len(env), context.temp_allocator)
+	for e, i in env do vars[i] = {strings.clone_to_cstring(e[0], context.temp_allocator), strings.clone_to_cstring(e[1], context.temp_allocator)}
+	cwd := strings.clone_to_cstring(dir, context.temp_allocator)
+	pid = posix.fork()
 	if pid == 0 {
+		if cli do posix.setpgid(0, 0)
 		posix.dup2(to_child[0], 0)
 		posix.dup2(from_child[1], 1)
-		devnull := posix.open("/dev/null", {.WRONLY})
-		posix.dup2(devnull, 2)
+		posix.dup2(from_child[1] if cli else posix.open("/dev/null", {.WRONLY}), 2)
+		for fd in ([4]posix.FD{to_child[0], to_child[1], from_child[0], from_child[1]}) do if fd > 2 do posix.close(fd) // else it would keep its own stdin open
+		for e in vars do posix.setenv(e[0], e[1], true)
 		posix.chdir(cwd)
 		posix.execv(argv[0], raw_data(argv))
 		posix._exit(127)
 	}
 	posix.close(to_child[0])
 	posix.close(from_child[1])
-	if pid < 0 do return nil
+	if pid < 0 {
+		posix.close(to_child[1])
+		posix.close(from_child[0])
+		return
+	}
+	if cli do posix.setpgid(pid, pid) // whoever runs first
 	posix.fcntl(from_child[0], .SETFL, posix.fcntl(from_child[0], .GETFL) | i32(posix.O_NONBLOCK))
 	posix.fcntl(from_child[0], .SETFD, i32(posix.FD_CLOEXEC))
 	posix.fcntl(to_child[1], .SETFD, i32(posix.FD_CLOEXEC))
-	posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN) // a crashed server must not kill the editor
+	posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN) // a crashed program must not kill the editor
+	return pid, to_child[1], from_child[0], true
+}
 
+@(private = "file")
+spawn_server :: proc(name: string, cmd: Server_Cmd) -> ^Server {
+	pid, in_fd, out_fd, ok := spawn_piped(cmd.argv, project_root)
+	if !ok do return nil
 	s := new(Server)
-	s^ = {name = name, pid = pid, in_fd = to_child[1], out_fd = from_child[0], settings = cmd.settings, status = "starting"}
+	s^ = {name = name, pid = pid, in_fd = in_fd, out_fd = out_fd, settings = cmd.settings, status = "starting"}
 	root := uri(project_root)
 	init_opts := "null"
 	if cmd.init_opts != nil do init_opts = string(json.marshal(cmd.init_opts, allocator = context.temp_allocator) or_else transmute([]u8)string("null"))

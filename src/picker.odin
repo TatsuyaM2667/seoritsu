@@ -10,7 +10,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 
-Picker_Kind :: enum {Files, Commands, List, Search, Actions, Terminal, Projects, Branches}
+Picker_Kind :: enum {Files, Commands, List, Search, Actions, Terminal, Projects, Branches, AI}
 
 Pick :: struct {
 	label, detail, path: string,
@@ -80,6 +80,8 @@ picker_choose :: proc(row: int) {
 		lsp_run_action(p.server, p.raw)
 	case .Terminal:
 		set_terminal(p.path)
+	case .AI:
+		ai_set(p.path)
 	case .Projects:
 		switch_project(p.path)
 	case .Branches:
@@ -106,7 +108,7 @@ open_palette :: proc() {
 }
 
 open_search :: proc() {
-	picker_open(.Search, "プロジェクト内を検索…", make([dynamic]Pick))
+	picker_open(.Search, "プロジェクト内を検索… (Ctrl+Enter で一致をすべて置換)", make([dynamic]Pick))
 	if b := cur_buf(); b != nil && has_sel(b) && b.anchor.line == b.cur.line {
 		append(&app.input, text_range(b, b.anchor, b.cur))
 		app.search_due = ticks_ms()
@@ -121,10 +123,15 @@ run_search :: proc() {
 	clear(&app.picks)
 	clear(&app.hits)
 	app.sel_idx = 0
-	if len(q) < 2 do return
+	if len(q) < 2 || project_root == "" do return
 	if rg := find_in_path("rg"); rg != "" {
-		_, out, _, err := os.process_exec({command = {rg, "--vimgrep", "--smart-case", "--fixed-strings", "--max-columns", "300", "--max-count", "50", "--", q, project_root}}, context.temp_allocator)
+		cmd := make([dynamic]string, context.temp_allocator)
+		append(&cmd, rg, "--vimgrep", "--max-columns", "300", "--max-count", "50")
+		append(&cmd, ..rg_flags())
+		append(&cmd, "--", q, project_root)
+		st, out, _, err := os.process_exec({command = cmd[:]}, context.temp_allocator)
 		if err != nil do return
+		if st.exit_code == 2 && len(out) == 0 && find_opt.regex do toast("正規表現が正しくありません")
 		for line in strings.split_lines(string(out), context.temp_allocator) {
 			// path:line:col:text
 			p1 := strings.index_byte(line, ':')
@@ -141,12 +148,11 @@ run_search :: proc() {
 		}
 	} else {
 		collect_files()
-		low := strings.to_lower(q, context.temp_allocator)
 		for f in app.files {
 			data, err := os.read_entire_file(f, context.temp_allocator)
 			if err != nil || slice.contains(data[:min(len(data), 512)], 0) do continue // binary
 			for l, i in strings.split_lines(string(data), context.temp_allocator) {
-				if j := strings.index(strings.to_lower(l, context.temp_allocator), low); j >= 0 do add_hit(f, i, j, l)
+				if ms := line_matches(l, q); len(ms) > 0 do add_hit(f, i, ms[0].a, l)
 			}
 			if len(app.picks) >= 1000 do break
 		}
@@ -240,11 +246,11 @@ draw_picker :: proc() {
 	q := string(app.input[:])
 	set_clip(r)
 	bl := baseline(field, app.ui)
-	if q == "" do text(field.x + 10 * S, bl, app.pick_title, app.ui, col("text.placeholder"))
-	qw := text(field.x + 10 * S, bl, q, app.ui, col("text"))
-	fill({field.x + 11 * S + qw, field.y + 8 * S, 2 * S, field.h - 16 * S}, col("cursor"))
+	draw_input(field, 10 * S, q, app.pick_title, true)
 	count := fmt.tprintf("%d", len(app.hits))
-	text(field.x + field.w - 10 * S - f32(text_width(count, app.ui - i32(S), true)), bl, count, app.ui - i32(S), col("text.muted"))
+	cx := field.x + field.w - 10 * S - f32(text_width(count, app.ui - i32(S), true))
+	text(cx, bl, count, app.ui - i32(S), col("text.muted"))
+	if app.pick_kind == .Search do draw_find_toggles(cx - 8 * S, field)
 	fill({r.x, r.y + 48 * S, r.w, 1}, col("border"))
 	if len(app.hits) == 0 {
 		msg := "見つかりません" if q != "" || app.pick_kind != .Search else "2 文字以上入力"
@@ -281,12 +287,29 @@ draw_picker :: proc() {
 	reset_clip()
 }
 
+// The text of a picker or bar field: value, what the IME is composing, caret.
+draw_input :: proc(r: Rect, indent: f32, value, hint: string, focused: bool) {
+	S := app.S
+	x, bl := r.x + indent, baseline(r, app.ui)
+	composing := app.preedit if focused else ""
+	if value == "" && composing == "" do text(x, bl, hint, app.ui, col("text.placeholder"))
+	x += text(x, bl, value, app.ui, col("text"))
+	if composing != "" {
+		w := text(x, bl, composing, app.ui, col("text"))
+		fill({x, bl + 4 * S, w, max(S, 1)}, col("accent"))
+		x += w
+	}
+	if !focused do return
+	fill({x + S, r.y + 8 * S, 2 * S, r.h - 16 * S}, col("cursor"))
+	plat_text_input(app.mode != .Line, {i32(x / S), i32(r.y / S), 2, i32(r.h / S)})
+}
+
 // Find / replace / go-to-line / rename bar.
 draw_inputbar :: proc() {
 	if app.mode == .Edit || app.mode == .Picker do return
 	S := app.S
 	two := app.mode == .Replace
-	w := 380 * S
+	w := (480 if app.mode == .Find || two else 380) * S
 	r := Rect{app.editor.x + app.editor.w - w - 24 * S, app.editor.y + 8 * S, w, (72 if two else 36) * S}
 	popup(r)
 	set_clip(r)
@@ -294,9 +317,7 @@ draw_inputbar :: proc() {
 		S := app.S
 		bl := baseline(r, app.ui)
 		draw_glyph_c(r.x + 12 * S, bl, icon, app.ui, col("text.accent") if focused else col("text.muted"))
-		if value == "" do text(r.x + 34 * S, bl, hint, app.ui, col("text.placeholder"))
-		qw := text(r.x + 34 * S, bl, value, app.ui, col("text"))
-		if focused do fill({r.x + 35 * S + qw, r.y + 9 * S, 2 * S, r.h - 18 * S}, col("cursor"))
+		draw_input(r, 34 * S, value, hint, focused)
 	}
 	row := Rect{r.x, r.y, r.w, 36 * S}
 	q := string(app.input[:])
@@ -319,6 +340,13 @@ draw_inputbar :: proc() {
 	case .Prompt:
 		draw_field(row, prompt.icon, q, prompt.hint, true)
 	case .Edit, .Picker:
+	}
+	if app.mode == .Find || two {
+		x := draw_find_toggles(r.x + r.w - 8 * S, row)
+		if label := find_count_label(cur_buf(), q); label != "" {
+			sz := app.ui - i32(S)
+			text(x - 6 * S - f32(text_width(label, sz, true)), baseline(row, sz), label, sz, col("text.muted"))
+		}
 	}
 	reset_clip()
 }

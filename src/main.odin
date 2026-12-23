@@ -31,7 +31,7 @@ app: struct {
 	line_h, cell_w:          f32,
 	titlebar, tabbar, crumbs: Rect,
 	editor, gutter:          Rect,
-	text, panel, status:     Rect,
+	text, panel, activity, status: Rect,
 	tab_h, crumb_h:          f32,
 	// mouse
 	mx, my:                  f32,
@@ -357,9 +357,12 @@ layout :: proc() {
 	app.line_h = math.round(f32(app.fs) * 1.5)
 	app.cell_w = f32(get_glyph('M', app.fs).adv)
 	title_h, tab_h, crumb_h, status_h := math.round(34 * S), math.round(36 * S), math.round(28 * S), math.round(26 * S)
-	pw: f32 = math.round(250 * S) if app.panel_on else 0
+	aw: f32 = math.round(ACTIVITY_W * S)
+	pw: f32 = 0
+	if app.panel_on do pw = math.round(clamp(app.W * 0.45, 250 * S, 380 * S) if app.panel_mode == .AI else 250 * S)
 	app.titlebar = {0, 0, app.W, title_h}
-	app.panel = {0, title_h, pw, app.H - title_h - status_h}
+	app.activity = {0, title_h, aw, app.H - title_h - status_h}
+	app.panel = {aw, title_h, pw, app.H - title_h - status_h}
 	app.status = {0, app.H - status_h, app.W, status_h}
 	app.tab_h, app.crumb_h = tab_h, crumb_h
 	term_layout()
@@ -399,6 +402,15 @@ CLOSERS :: ")]}\"'`"
 insert_text :: proc(b: ^Buffer, s: string) {
 	typed_one := utf8.rune_count(s) == 1
 	a, z := order(b.anchor, b.cur)
+	// an opener typed over a selection wraps it instead of replacing it
+	if k := strings.index_byte("([{\"'`", s[0]); typed_one && has_sel(b) && k >= 0 {
+		CLOSE := ")]}\"'`"
+		replace(b, z, z, CLOSE[k:k + 1])
+		replace(b, a, a, s, merge = true)
+		b.anchor = {a.line, a.col + 1}
+		b.cur = {z.line, z.col + (1 if z.line == a.line else 0)}
+		return
+	}
 	line := b.lines[z.line][:]
 	next: u8 = line[z.col] if z.col < len(line) else 0
 	if typed_one && !has_sel(b) {
@@ -423,6 +435,13 @@ insert_text :: proc(b: ^Buffer, s: string) {
 	}
 	p := replace(b, a, z, s, merge = typed_one && !has_sel(b))
 	go(b, p, false)
+	// a closer that starts its line lines up with its opener
+	if typed_one && strings.index_byte(")]}", s[0]) >= 0 && len(indent_of(b, p.line)) == p.col - 1 {
+		if o, c, ok := bracket_pair(b); ok && c == (Pos{p.line, p.col - 1}) && o.line < p.line {
+			e := replace(b, {p.line, 0}, c, strings.clone(indent_of(b, o.line), context.temp_allocator), merge = true)
+			go(b, {e.line, e.col + 1}, false)
+		}
+	}
 }
 
 newline :: proc(b: ^Buffer) {
@@ -542,34 +561,6 @@ accept_completion :: proc(b: ^Buffer) {
 	app.comp_on = false
 }
 
-find_next :: proc(b: ^Buffer, back: bool, quiet := false) {
-	needle := strings.to_lower(string(app.input[:]), context.temp_allocator)
-	if needle == "" do return
-	n := len(b.lines)
-	start := b.cur if !back else b.anchor
-	_, start = order(b.anchor, b.cur)
-	if back do start, _ = order(b.anchor, b.cur)
-	for k in 0 ..= n {
-		l := (start.line + (n - k if back else k)) % n
-		s := strings.to_lower(line_str(b, l), context.temp_allocator)
-		i := -1
-		if back {
-			lim := start.col if k == 0 else len(s)
-			i = strings.last_index(s[:min(lim, len(s))], needle)
-		} else {
-			from := start.col if k == 0 else 0
-			if j := strings.index(s[from:], needle); j >= 0 do i = from + j
-		}
-		if i >= 0 {
-			b.anchor = {l, i}
-			b.cur = {l, i + len(needle)}
-			ensure_visible(b)
-			return
-		}
-	}
-	if !quiet do toast("見つかりません")
-}
-
 delete_line :: proc(b: ^Buffer) {
 	a, z := order(b.anchor, b.cur)
 	if z.line + 1 < len(b.lines) {
@@ -603,6 +594,7 @@ on_mouse :: proc(ev: Ev) {
 		}
 		app.mx, app.my = x, y
 		drag_motion(x, y)
+		if term.selecting do term.sel[1] = term_cell_at(x, y, true)
 		if app.minimap_drag && b != nil do minimap_click(b, y)
 		if app.selecting && b != nil {
 			b.cur = pos_at(b, x, y)
@@ -610,9 +602,10 @@ on_mouse :: proc(ev: Ev) {
 		}
 	case .Up:
 		drag_release()
-		app.selecting = false
+		app.selecting, term.selecting = false, false
 		app.minimap_drag = false
 	case .Wheel:
+		if contains(app.activity, x, y) do return
 		if app.panel_on && contains(app.panel, x, y) {
 			app.panel_scroll = max(app.panel_scroll - ev.wheel * 3 * PANEL_ROW * S, 0)
 		} else if term_on() && contains(term.rect, x, y) {
@@ -623,6 +616,8 @@ on_mouse :: proc(ev: Ev) {
 	case .Down:
 		app.hover = ""
 		if menu_click(x, y) do return
+		if ev.button == 1 && activity_click(x, y) do return
+		if cur_buf() == nil && ev.button == 1 && status_click(x, y) do return
 		if len(panes) > 0 && app.mode == .Edit && y > app.titlebar.h && y < app.status.y && !(app.panel_on && contains(app.panel, x, y)) && !(term_on() && contains(term.rect, x, y)) {
 			if i := pane_at(x); i != pane_i {
 				focus_pane(i)
@@ -633,13 +628,14 @@ on_mouse :: proc(ev: Ev) {
 		if ev.button == 1 && status_click(x, y) do return
 		if term_on() && contains(term.rect, x, y) {
 			term.focus, app.panel_focus = true, false
-			if ev.button == 2 do term_paste(plat_get_clipboard_text())
+			term_mouse_down(ev, x, y)
 			return
 		}
 		term.focus = false
 		if ev.button == 3 && app.mode == .Edit {
 			if app.panel_on && contains(app.panel, x, y) {
-				if app.panel_mode == .Outline do return
+				if app.panel_mode == .AI do ai_menu(x, y)
+				if app.panel_mode != .Files do return
 				app.panel_focus = true
 				panel_menu(x, y, int((y - app.panel.y - PANEL_TOP * S + app.panel_scroll) / (PANEL_ROW * S)) if y > app.panel.y + PANEL_TOP * S else -1)
 			} else if contains(app.tabbar, x, y) {
@@ -688,9 +684,17 @@ on_mouse :: proc(ev: Ev) {
 		}
 		if app.panel_on && contains(app.panel, x, y) {
 			app.panel_focus = true
+			if app.panel_mode == .AI {
+				ai.splash = 0 // a click skips the animation
+				return
+			}
 			i := int((y - app.panel.y - PANEL_TOP * S + app.panel_scroll) / (PANEL_ROW * S))
 			if app.panel_mode == .Outline {
 				if ev.button == 1 && y > app.panel.y + PANEL_TOP * S do outline_click(i)
+				return
+			}
+			if app.panel_mode == .Git {
+				if ev.button == 1 && y > app.panel.y + PANEL_TOP * S do git_panel_click(i, x)
 				return
 			}
 			if ev.button == 1 && y > app.panel.y + PANEL_TOP * S && i >= 0 && i < len(app.tree) {
@@ -907,16 +911,7 @@ draw_editor :: proc() {
 	fill({app.gutter.x + app.gutter.w, app.editor.y, app.editor.w - app.gutter.w, app.editor.h}, col("editor.background"))
 	b := cur_buf()
 	if b == nil {
-		set_clip(app.editor)
-		y := app.editor.y + app.editor.h / 2 - 40 * S
-		lines := []string{"Seoritsu", "Ctrl+P  ファイルを開く", "Ctrl+B  プロジェクトパネル", "Ctrl+Q  終了"}
-		for s, i in lines {
-			sz := app.ui * 2 if i == 0 else app.ui
-			w := f32(text_width(s, sz, true))
-			text(app.editor.x + (app.editor.w - w) / 2, y, s, sz, col("text.accent") if i == 0 else col("text.muted"))
-			y += f32(sz) * 1.9
-		}
-		reset_clip()
+		draw_start()
 		return
 	}
 	disp_update(b)
@@ -934,7 +929,7 @@ draw_editor :: proc() {
 	defer b.ts_lo, b.ts_hi = 0, 0 // ts_lines lives in the frame's temp memory
 	sa, sz := order(b.anchor, b.cur)
 	tabw := f32(b.tab_size) * app.cell_w
-	needle := strings.to_lower(string(app.input[:]), context.temp_allocator) if app.mode == .Find || app.mode == .Replace else ""
+	needle := string(app.input[:]) if app.mode == .Find || app.mode == .Replace else ""
 	in_block := block_state(b, min(first_line, len(b.lines) - 1))
 	cur_ind := len(indent_of(b, b.cur.line))
 	// every caret as an ordered (start, end) pair
@@ -1038,17 +1033,9 @@ draw_editor :: proc() {
 		}
 		// find matches
 		if needle != "" {
-			low := strings.to_lower(s, context.temp_allocator)
-			from := 0
-			for {
-				j := strings.index(low[from:], needle)
-				if j < 0 do break
-				a := from + j
-				if a >= c0 && a < c1 {
-					x0, x1 := x_in_line(b, l, a), x_in_line(b, l, a + len(needle))
-					rrect({tx + x0, y + 1, x1 - x0, app.line_h - 2}, 3 * S, col("editor.document_highlight.read_background"))
-				}
-				from = a + len(needle)
+			for m in line_matches(s, needle) do if m.a >= c0 && m.a < c1 {
+				x0, x1 := x_in_line(b, l, m.a), x_in_line(b, l, m.z)
+				rrect({tx + x0, y + 1, x1 - x0, app.line_h - 2}, 3 * S, col("editor.document_highlight.read_background"))
 			}
 		}
 		// indent guides
@@ -1123,7 +1110,7 @@ draw_editor :: proc() {
 		set_clip(app.text)
 		cx := app.text.x - b.scroll_x + row_x(b, b.cur)
 		cy := y0 + f32(cr - first) * app.line_h
-		if app.preedit != "" {
+		if app.preedit != "" && app.text_focus && app.mode == .Edit {
 			w := f32(text_width(app.preedit, app.fs))
 			fill({cx, cy, w, app.line_h}, col("elevated_surface.background"))
 			text(cx, cy + base_off, app.preedit, app.fs, col("text"), false)
@@ -1137,7 +1124,7 @@ draw_editor :: proc() {
 			ex := app.text.x - b.scroll_x + row_x(b, e[1])
 			fill({ex, y0 + f32(er - first) * app.line_h + 2 * S, max(2 * S, 2), app.line_h - 4 * S}, col("cursor"))
 		}
-		if app.text_focus do plat_text_input(app.mode == .Edit, {i32(cx / S), i32(cy / S), i32(2), i32(app.line_h / S)})
+		if app.text_focus && app.mode == .Edit do plat_text_input(true, {i32(cx / S), i32(cy / S), i32(2), i32(app.line_h / S)})
 	}
 	reset_clip()
 	draw_minimap(b)
@@ -1194,6 +1181,14 @@ draw_panel :: proc() {
 	draw_panel_tabs()
 	if app.panel_mode == .Outline {
 		draw_outline()
+		return
+	}
+	if app.panel_mode == .Git {
+		draw_git_panel()
+		return
+	}
+	if app.panel_mode == .AI {
+		ai_draw()
 		return
 	}
 	top := r.y + PANEL_TOP * S
@@ -1355,6 +1350,7 @@ frame :: proc() {
 	if app.panel_on do draw_panel()
 	draw_drop_target()
 	draw_status()
+	draw_activity()
 	draw_hover()
 	draw_completion()
 	draw_signature()
@@ -1381,21 +1377,27 @@ main :: proc() {
 		fmt.eprintln("seoritsu: cannot open a Wayland window")
 		os.exit(1)
 	}
-	app.running, app.S, app.panel_on = true, 1, true
+	app.running, app.S = true, 1
+	app.panel_on = false
 	app.wrap = zed.soft_wrap
-	project_root = os.get_working_directory(context.allocator) or_else "/"
+	project_root = ""
 	open_list: [dynamic]string
 	for a in os.args[1:] {
 		abs, _ := filepath.abs(a)
 		if os.is_dir(abs) do project_root = abs
 		else do append(&open_list, abs)
 	}
-	if len(open_list) > 0 && len(os.args) == 2 do project_root = filepath.dir(open_list[0])
+	if len(open_list) > 0 && project_root == "" do project_root = filepath.dir(open_list[0])
+	app.panel_on = project_root != ""
 	refresh_tree()
-	recent_add(project_root)
-	for p in open_list do open_file(p)
-	app.active = 0
-	if len(os.args) == 1 || (len(open_list) == 0 && len(os.args) == 2) do session_restore()
+	if project_root != "" {
+		recent_add(project_root)
+		for p in open_list do open_file(p)
+		app.active = 0
+		if len(os.args) == 1 || (len(open_list) == 0 && len(os.args) == 2) do session_restore()
+	}
+
+	ai_load()
 
 	dump := os.get_env("SEORITSU_DUMP", context.allocator)
 	if dump != "" do zed.autosave = false // test runs must never write files
@@ -1459,17 +1461,20 @@ main :: proc() {
 
 		fds := make([dynamic]posix.FD, context.temp_allocator)
 		lsp_fds(&fds)
-		if term.alive do append(&fds, term.fd)
+		term_fds(&fds)
+		if ai.busy do append(&fds, ai.fd)
 		timeout := -1
 		hover_wait := !app.hover_asked && contains(app.text, app.mx, app.my)
 		if hover_wait || app.toast != "" || len(app.saving) > 0 || dump != "" || app.search_due != 0 do timeout = 100
 		if b := cur_buf(); b != nil && b.toks_due > 0 do timeout = 50
 		if b := cur_buf(); b != nil && app.panel_on && app.panel_mode == .Outline && (outline.buf != b || outline.version != b.version) do timeout = 100
+		if ai_animating() do timeout, dirty = 16, true
 		if b := cur_buf(); b != nil && b.ts_dirty do timeout = 0 // keep parsing in slices
 		alive, redraw, timed_out := plat_wait(timeout, fds[:])
 		if !alive do break
 		if lsp_poll() do dirty = true
-		if term_poll() do dirty = true
+		if term_poll_all() do dirty = true
+		if ai_poll() do dirty = true
 		// buffer releases / frame callbacks also wake us: only real input means a redraw
 		if redraw || len(events) > 0 do dirty = true
 		_ = timed_out
@@ -1506,6 +1511,7 @@ main :: proc() {
 	}
 	if dump == "" do session_save()
 	lsp_shutdown()
-	term_close()
+	term_close_all()
+	ai_stop()
 	exec_switch() // a project switch: start over in the other folder
 }

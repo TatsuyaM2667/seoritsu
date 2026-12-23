@@ -96,9 +96,8 @@ split_panes :: proc(t: ^testing.T) {
 pty_shell :: proc(t: ^testing.T) {
 	term.grid, term.alt, term.cols, term.rows, term.scrollback, term.params = nil, nil, 0, 0, nil, nil
 	term.using_alt, term.state = false, .Ground
-	old_shell := os.get_env("SHELL", context.temp_allocator)
-	os.set_env("SHELL", "/bin/sh")
-	defer os.set_env("SHELL", old_shell)
+	dir, old := test_env() // no kuraokami in reach: plain /bin/sh
+	defer test_env_end(dir, old)
 	project_root = "/tmp"
 	term_resize(40, 5)
 	testing.expect(t, term_start(), "pty + fork")
@@ -118,4 +117,107 @@ pty_shell :: proc(t: ^testing.T) {
 		time.sleep(10 * time.Millisecond)
 	}
 	testing.expect(t, !term.alive, "shell exit closes the terminal")
+}
+
+@(test)
+term_selection :: proc(t: ^testing.T) {
+	term, terms, term_i = {}, nil, 0
+	term_resize(10, 3)
+	term_reset()
+	term_feed(transmute([]u8)string("ab 日本\r\nabcdefghijkl\r\nend"))
+	// the wrapped line is copied as one line, the first row scrolled into history
+	term.sel = {{0, 3}, {3, 3}}
+	testing.expect_value(t, len(term.scrollback), 1)
+	testing.expect_value(t, term_sel_text(), "日本\nabcdefghijkl\nend")
+	term.sel = {{1, 3}, {1, 1}} // dragged backwards
+	testing.expect_value(t, term_sel_text(), "bc")
+	term_feed(transmute([]u8)string("\r\nmore")) // scrolling doesn't move the selection
+	testing.expect_value(t, term_sel_text(), "bc")
+
+	loc :: proc(s: string) -> (string, [2]int) {
+		p, l, c := parse_loc(s)
+		return p, {l, c}
+	}
+	for c in ([?]struct {s, p: string, at: [2]int}{
+		{"src/a.odin:12:3:", "src/a.odin", {12, 3}},
+		{"/x/a.odin(12:3)", "/x/a.odin", {12, 3}},
+		{"(lib/a.ts:3:4)", "lib/a.ts", {3, 4}},
+		{"a.c", "a.c", {0, 0}},
+	}) {
+		p, at := loc(c.s)
+		testing.expect_value(t, p, c.p)
+		testing.expect_value(t, at, c.at)
+	}
+	term = {}
+}
+
+// Two shells: each keeps its own screen, the one in the background is still read, exits clean up.
+@(test)
+several_terminals :: proc(t: ^testing.T) {
+	term, terms, term_i = {}, nil, 0
+	dir, old := test_env() // no kuraokami in reach: plain /bin/sh
+	defer test_env_end(dir, old)
+	project_root = "/tmp"
+	wait :: proc(done: proc() -> bool) -> bool {
+		for _ in 0 ..< 300 {
+			term_poll_all()
+			if done() do return true
+			time.sleep(10 * time.Millisecond)
+		}
+		return false
+	}
+	shows :: proc(s: string) -> bool {
+		for y in 0 ..< term.rows do if row_text(y) == s do return true
+		return false
+	}
+	term_new()
+	term_new()
+	testing.expect_value(t, len(terms), 2)
+	testing.expect_value(t, term_i, 1)
+	term_write("echo se''cond\n")
+	term_swap(0)
+	term_write("echo fi''rst\n")
+	testing.expect(t, wait(proc() -> bool {return shows("first")}), "first shell")
+	testing.expect(t, !shows("second"), "separate screens")
+	term_swap(1)
+	testing.expect(t, wait(proc() -> bool {return shows("second")}), "output read in the background")
+	term_swap(0)
+	term_write("exit\n")
+	testing.expect(t, wait(proc() -> bool {return len(terms) == 1}), "first one exits")
+	testing.expect(t, term.alive && term.on && shows("second"), "its neighbour takes over")
+	term_close_all()
+	testing.expect(t, !term.alive && !term.on && len(terms) == 0, "all closed")
+	term = {}
+}
+
+// Kuraokami, the default terminal app, provides the shell of the built-in terminal and opens in the project.
+@(test)
+kuraokami_terminal :: proc(t: ^testing.T) {
+	dir, old := test_env()
+	defer test_env_end(dir, old)
+	term, terms, term_i = {}, nil, 0
+	project_root = pj(dir, "proj")
+	test_exe(dir, "kuraokami", `echo "got $*" | tee "$HOME/got"; exec sleep 5`)
+	term_resize(150, 5)
+	testing.expect(t, term_start(), "starts")
+	for _ in 0 ..< 300 {
+		term_poll()
+		if row_text(0) != "" do break
+		time.sleep(10 * time.Millisecond)
+	}
+	testing.expect_value(t, row_text(0), "got --shell")
+	term_exited()
+	term = {}
+
+	got := pj(dir, "got")
+	os.remove(got)
+	open_terminal()
+	want := strings.concatenate({"got --working-directory ", project_root, "\n"}, context.temp_allocator)
+	data: []u8
+	for _ in 0 ..< 300 {
+		data, _ = os.read_entire_file(got, context.temp_allocator)
+		if len(data) > 0 do break
+		time.sleep(10 * time.Millisecond)
+	}
+	testing.expect_value(t, string(data), want)
 }

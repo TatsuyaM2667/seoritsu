@@ -132,7 +132,7 @@ remove_from_other_panes :: proc(b: ^Buffer) {
 // Column i of the editor area (right of the project panel).
 pane_rect :: proc(i: int) -> Rect {
 	n := f32(pane_count())
-	x0 := app.panel.w if app.panel_on else 0
+	x0 := panel_right()
 	w := (app.W - x0) / n
 	return {x0 + w * f32(i), app.titlebar.h, w, app.H - app.titlebar.h - app.status.h - term_h()}
 }

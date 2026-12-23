@@ -6,7 +6,7 @@ package main
 
 import "core:strings"
 
-Panel_Mode :: enum {Files, Outline}
+Panel_Mode :: enum {Files, Outline, Git, AI}
 
 outline: struct {
 	items:   [dynamic]Pick,
@@ -59,17 +59,22 @@ outline_click :: proc(i: int) {
 draw_panel_tabs :: proc() {
 	S := app.S
 	r := app.panel
-	x := r.x + 8 * S
+	x := r.x + 4 * S
+	LABELS := [Panel_Mode]string{.Files = "ファイル", .Outline = "アウトライン", .Git = "git", .AI = "AI"}
 	for m in Panel_Mode {
-		label := "ファイル" if m == .Files else "アウトライン"
-		w := f32(text_width(label, app.ui - i32(S), true)) + 20 * S
+		label := LABELS[m]
+		w := f32(text_width(label, app.ui - i32(S), true)) + 12 * S
 		br := Rect{x, r.y + 4 * S, w, (PANEL_TABS - 8) * S}
 		on := app.panel_mode == m
 		if on do rrect(br, 5 * S, col("element.selected"))
 		else if contains(br, app.mx, app.my) do rrect(br, 5 * S, col("element.hover"))
-		text(x + 10 * S, baseline(br, app.ui - i32(S)), label, app.ui - i32(S), col("text") if on else col("text.muted"))
-		append(&status_buttons, Ui_Button{br, proc() {app.panel_mode = .Files} if m == .Files else proc() {app.panel_mode = .Outline; app.panel_scroll = 0}})
-		x += w + 4 * S
+		text(x + 6 * S, baseline(br, app.ui - i32(S)), label, app.ui - i32(S), col("text") if on else col("text.muted"))
+		run := proc() {app.panel_mode = .Files}
+		if m == .Outline do run = proc() {app.panel_mode = .Outline; app.panel_scroll = 0}
+		if m == .Git do run = proc() {if app.panel_mode != .Git do git_panel_toggle()}
+		if m == .AI do run = ai_show
+		append(&status_buttons, Ui_Button{br, run})
+		x += w + 2 * S
 	}
 	fill({r.x, r.y + PANEL_TABS * S - 1, r.w - 1, 1}, col("border.variant"))
 }

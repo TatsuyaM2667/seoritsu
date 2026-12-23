@@ -86,7 +86,7 @@ on_dnd :: proc(ev: Ev) {
 		if len(paths) == 0 do return
 		x, y := dnd_at.x, dnd_at.y
 		if app.panel_on && contains(app.panel, x, y) {
-			if app.panel_mode == .Outline do return
+			if app.panel_mode != .Files do return
 			dir := drop_dir_at(y)
 			n := 0
 			for p in paths do if transfer(p, dir, ev.button == 2) do n += 1
@@ -102,7 +102,7 @@ on_dnd :: proc(ev: Ev) {
 
 // Ring around the folder a drop would land in.
 draw_drop_target :: proc() {
-	if !dnd_on || !app.panel_on || !contains(app.panel, dnd_at.x, dnd_at.y) do return
+	if !dnd_on || !app.panel_on || app.panel_mode != .Files || !contains(app.panel, dnd_at.x, dnd_at.y) do return
 	S := app.S
 	dir := drop_dir_at(dnd_at.y)
 	if dir == project_root {
@@ -191,7 +191,7 @@ panel_duplicate :: proc(path: string) {
 
 // Ctrl+C / X / V / D while the panel has focus; true if handled.
 panel_clip_key :: proc(ev: Ev) -> bool {
-	if !(app.mode == .Edit && app.panel_focus && app.panel_on) || ev.mods != {.Ctrl} do return false
+	if !(app.mode == .Edit && app.panel_focus && app.panel_on && app.panel_mode == .Files) || ev.mods != {.Ctrl} do return false
 	switch ev.key {
 	case 'c': panel_copy(panel_sel_path(), false)
 	case 'x': panel_copy(panel_sel_path(), true)
@@ -238,8 +238,29 @@ recent_picker :: proc() {
 	picker_open(.Projects, "最近のプロジェクトを開く…", items)
 }
 
+open_file_prompt :: proc() {
+	prompt_open("開くファイルのパス", 0xf15b, "", proc(q: string) {
+		p := strings.trim_space(q)
+		if strings.has_prefix(p, "~") do p = strings.concatenate({os.get_env("HOME", context.temp_allocator), p[1:]}, context.temp_allocator)
+		abs, _ := filepath.abs(p, context.temp_allocator)
+		if !os.exists(abs) || os.is_dir(abs) {
+			toast(fmt.tprintf("ファイルがありません: %s", p))
+			return
+		}
+		open_file(abs)
+	})
+}
+
+new_window :: proc(path := "") {
+	args: [dynamic]string
+	append(&args, "/proc/self/exe")
+	if path != "" do append(&args, path)
+	cwd := project_root if project_root != "" else (os.get_working_directory(context.temp_allocator) or_else "/")
+	spawn_detached(args[:], cwd)
+}
+
 open_folder_prompt :: proc() {
-	start := strings.concatenate({filepath.dir(project_root), "/"}, context.temp_allocator)
+	start := "" if project_root == "" else strings.concatenate({filepath.dir(project_root), "/"}, context.temp_allocator)
 	prompt_open("開くフォルダのパス", 0xf07c, start, proc(q: string) {
 		p := strings.trim_space(q)
 		if strings.has_prefix(p, "~") do p = strings.concatenate({os.get_env("HOME", context.temp_allocator), p[1:]}, context.temp_allocator)

@@ -135,7 +135,10 @@ text :: proc(x, y: f32, s: string, size: i32, c: Color, ui := true) -> f32 {
 }
 
 glyph :: proc(pen, by: i32, r: rune, size: i32, c: Color, ui := false) {
-	g := get_glyph(r, size, ui)
+	blit_glyph(get_glyph(r, size, ui), pen, by, c)
+}
+
+blit_glyph :: proc(g: Glyph, pen, by: i32, c: Color) {
 	gx, gy := pen + g.left, by - g.top
 	for j in 0 ..< g.h {
 		py := gy + j

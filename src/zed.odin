@@ -482,6 +482,13 @@ is_under :: proc(p, dir: string) -> bool {
 	return p == dir || strings.has_prefix(p, strings.concatenate({strings.trim_suffix(dir, "/"), "/"}, context.temp_allocator))
 }
 
+// Also ~/.local/bin, which launchers don't always have in PATH.
+find_app :: proc(name: string) -> string {
+	if p := find_in_path(name); p != "" do return p
+	p := pj(os.get_env("HOME", context.temp_allocator), ".local/bin", name)
+	return strings.clone(p) if is_exe(p) else ""
+}
+
 find_in_path :: proc(name: string) -> string {
 	for d in strings.split(os.get_env("PATH", context.temp_allocator), ":", context.temp_allocator) {
 		// relative entries ("", ".") would run a same-named program from the opened project

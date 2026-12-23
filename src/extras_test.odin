@@ -195,3 +195,38 @@ folds_survive_restart :: proc(t: ^testing.T) {
 	app.bufs = nil
 	os.remove_all(dir)
 }
+
+@(test)
+activity_bar :: proc(t: ^testing.T) {
+	app.S, app.activity = 1, {0, 34, ACTIVITY_W, 700}
+	app.panel_on, app.panel_mode, app.panel_focus, app.panel_scroll = false, .Files, false, 0
+	click :: proc(a: Activity) {
+		r := activity_row(a)
+		activity_click(r.x + r.w / 2, r.y + r.h / 2)
+	}
+	click(.Files)
+	testing.expect(t, app.panel_on && app.panel_mode == .Files, "files opens the panel")
+	click(.Outline)
+	testing.expect(t, app.panel_on && app.panel_mode == .Outline, "outline switches the panel")
+	click(.Files)
+	testing.expect(t, app.panel_on && app.panel_mode == .Files, "files switches back")
+	click(.Files)
+	testing.expect(t, !app.panel_on, "clicking the active icon hides the panel")
+	app.activity, app.panel_on, app.panel_mode = {}, false, .Files
+}
+
+@(test)
+ai_panel :: proc(t: ^testing.T) {
+	dir, old := test_env() // no claude in reach
+	defer test_env_end(dir, old)
+	ai, project_root = {}, dir
+	app.S, app.panel_on, app.panel_mode, app.panel_focus, app.panel_scroll = 1, false, .Files, false, 0
+	ai_toggle()
+	testing.expect(t, app.panel_on && app.panel_mode == .AI, "ai tab opens the panel")
+	ai_submit("こんにちは")
+	testing.expect(t, len(ai.items) == 2 && ai.items[0].role == .User, "question and placeholder are stored")
+	ai_toggle()
+	testing.expect(t, app.panel_mode == .Files, "ai tab switches back to files")
+	ai_clear()
+	app.panel_on, app.panel_mode = false, .Files
+}

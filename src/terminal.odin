@@ -7,6 +7,8 @@ package main
 import "core:c"
 import "core:fmt"
 import "core:os"
+import "core:path/filepath"
+import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import "core:unicode/utf8"
@@ -25,7 +27,7 @@ SCROLLBACK :: 3000
 
 Parse_State :: enum {Ground, Esc, Csi, Osc, Osc_Esc, Charset}
 
-term: struct {
+Term :: struct {
 	on, focus, alive:  bool,
 	fd:                posix.FD,
 	pid:               posix.pid_t,
@@ -50,9 +52,87 @@ term: struct {
 	inter:             u8,
 	utf:               [4]u8,
 	ulen, uneed:       int,
+	// mouse selection: start and end as {row, column}, rows counted from the oldest history line
+	sel:               [2][2]int,
+	selecting:         bool,
 	// layout
 	rect, body:        Rect,
 	height:            f32, // panel height in px (unscaled)
+}
+
+// `term` is the shell on screen. With several, `terms` holds all of them (the slot of the
+// current one is stale until term_swap writes it back), the same scheme as panes.
+term: Term
+terms: [dynamic]Term
+term_i: int
+
+@(private = "file")
+term_load :: proc(i: int) {
+	next := terms[i]
+	next.on, next.focus, next.height, next.rect, next.body = term.on, term.focus, term.height, term.rect, term.body // the panel is shared
+	term, term_i = next, i
+}
+
+term_swap :: proc(i: int) {
+	if i == term_i || i < 0 || i >= len(terms) do return
+	term.selecting = false
+	terms[term_i] = term
+	term_load(i)
+}
+
+term_new :: proc() {
+	if !term.alive { // the first one
+		term.on = false
+		term_toggle()
+		return
+	}
+	if len(terms) == 0 do append(&terms, term)
+	append(&terms, Term{})
+	term_swap(len(terms) - 1)
+	if !term_start() {
+		term_drop()
+		toast("ターミナルを起動できませんでした")
+	}
+	term.on, term.focus = true, true
+}
+
+term_cycle :: proc(d: int) {
+	if n := len(terms); n > 1 do term_swap((term_i + d + n) % n)
+}
+
+// Forgets the current shell and shows its neighbour (only with several).
+@(private = "file")
+term_drop :: proc() {
+	delete(term.grid)
+	delete(term.alt)
+	delete(term.params)
+	for l in term.scrollback do delete(l)
+	delete(term.scrollback)
+	ordered_remove(&terms, term_i)
+	term_load(min(term_i, len(terms) - 1))
+}
+
+term_fds :: proc(out: ^[dynamic]posix.FD) {
+	if term.alive do append(out, term.fd)
+	for t, i in terms do if i != term_i do append(out, t.fd)
+}
+
+// Reads every shell, so the ones in the background never block on a full pipe.
+term_poll_all :: proc() -> bool {
+	changed := term_poll()
+	for i := len(terms) - 1; i >= 0; i -= 1 {
+		if i == term_i || i >= len(terms) do continue
+		keep, n := term_i, len(terms)
+		term_swap(i)
+		if term_poll() do changed = true
+		if len(terms) < n && i < keep do keep -= 1 // that shell exited
+		term_swap(keep)
+	}
+	return changed
+}
+
+term_close_all :: proc() {
+	for term.alive do term_exited()
 }
 
 term_on :: proc() -> bool {return term.on}
@@ -86,6 +166,16 @@ Winsize :: struct {
 	row, col, xpixel, ypixel: u16,
 }
 
+// Kuraokami (the default terminal app) brings its prompt, completions and aliases into the panel:
+// `kuraokami --shell` turns into the user's shell. With another app chosen, $SHELL as it is.
+@(private = "file")
+term_argv :: proc() -> (argv: [3]cstring) {
+	exe := terminal_app()
+	if filepath.base(exe) == "kuraokami" do return {strings.clone_to_cstring(exe, context.temp_allocator), "--shell", nil}
+	shell := os.get_env("SHELL", context.temp_allocator)
+	return {strings.clone_to_cstring(shell if shell != "" else "/bin/sh", context.temp_allocator), nil, nil}
+}
+
 term_start :: proc() -> bool {
 	fd := posix.posix_openpt({.RDWR, .NOCTTY})
 	if fd < 0 do return false
@@ -94,11 +184,9 @@ term_start :: proc() -> bool {
 		return false
 	}
 	slave := strings.clone_to_cstring(string(posix.ptsname(fd)), context.temp_allocator)
-	shell := os.get_env("SHELL", context.temp_allocator)
-	if shell == "" do shell = "/bin/sh"
-	cshell := strings.clone_to_cstring(shell, context.temp_allocator)
-	argv := []cstring{cshell, nil}
-	cwd := strings.clone_to_cstring(project_root, context.temp_allocator)
+	argv := term_argv()
+	cwd_dir := project_root if project_root != "" else (os.get_working_directory(context.temp_allocator) or_else "/")
+	cwd := strings.clone_to_cstring(cwd_dir, context.temp_allocator)
 	if term.cols == 0 do term_resize(80, 24)
 	ws := Winsize{u16(term.rows), u16(term.cols), 0, 0}
 	pid := posix.fork()
@@ -120,7 +208,7 @@ term_start :: proc() -> bool {
 		posix.setenv("COLORTERM", "truecolor", true)
 		posix.setenv("TERM_PROGRAM", "seoritsu", true)
 		posix.chdir(cwd)
-		posix.execv(cshell, raw_data(argv))
+		posix.execv(argv[0], raw_data(argv[:]))
 		posix._exit(127)
 	}
 	posix.fcntl(fd, .SETFL, posix.fcntl(fd, .GETFL) | i32(posix.O_NONBLOCK))
@@ -129,11 +217,22 @@ term_start :: proc() -> bool {
 	return true
 }
 
-term_close :: proc() {
-	if !term.alive do return
-	posix.close(term.fd) // the shell gets SIGHUP
+// The shell is gone, or goes now: closing the pty sends it SIGHUP.
+term_exited :: proc() {
+	posix.close(term.fd)
 	posix.waitpid(term.pid, nil, {.NOHANG})
+	if len(terms) > 1 {
+		term_drop()
+		return
+	}
+	clear(&terms)
+	term_i = 0
 	term.alive, term.on, term.focus = false, false, false
+	// keep the next start clean
+	term.cx, term.cy, term.using_alt, term.view_off, term.sel = 0, 0, false, 0, {}
+	for &cl in term.grid do cl = {}
+	for l in term.scrollback do delete(l)
+	clear(&term.scrollback)
 }
 
 term_write :: proc(s: string) {
@@ -162,12 +261,7 @@ term_poll :: proc() -> bool {
 			continue
 		}
 		if n == 0 || (posix.errno() != .EAGAIN && posix.errno() != .EINTR) {
-			term_close() // the shell exited
-			// keep the next start clean
-			term.cx, term.cy, term.using_alt, term.view_off = 0, 0, false, 0
-			for &cl in term.grid do cl = {}
-			for l in term.scrollback do delete(l)
-			clear(&term.scrollback)
+			term_exited()
 			return true
 		}
 		break
@@ -191,7 +285,7 @@ term_resize :: proc(cols, rows: int) {
 	shift := max(term.rows - rows, 0)
 	term.grid = remap(term.grid, term.cols, term.rows, cols, rows)
 	term.alt = remap(term.alt, term.cols, term.rows, cols, rows)
-	term.cols, term.rows = cols, rows
+	term.cols, term.rows, term.sel = cols, rows, {}
 	term.cy = clamp(term.cy - shift, 0, rows - 1)
 	term.cx = clamp(term.cx, 0, cols - 1)
 	term.top, term.bot = 0, rows - 1
@@ -222,6 +316,8 @@ scroll_up :: proc(n: int) {
 			if len(term.scrollback) > SCROLLBACK {
 				delete(term.scrollback[0])
 				ordered_remove(&term.scrollback, 0)
+				for &p in term.sel do p[0] -= 1
+				if min(term.sel[0][0], term.sel[1][0]) < 0 do term.sel = {}
 			}
 		}
 		for y in term.top ..< term.bot do copy(row_cells(y), row_cells(y + 1))
@@ -383,7 +479,7 @@ csi :: proc(final: u8) {
 		case 47, 1047, 1049:
 			if set == term.using_alt do continue
 			if set do term.saved = {term.cx, term.cy}
-			term.using_alt = set
+			term.using_alt, term.sel = set, {}
 			if set do for &cl in term.alt do cl = {}
 			else do term.cx, term.cy = term.saved[0], term.saved[1]
 		}
@@ -415,6 +511,7 @@ csi :: proc(final: u8) {
 		case 3:
 			for l in term.scrollback do delete(l)
 			clear(&term.scrollback)
+			term.view_off, term.sel = 0, {}
 		}
 	case 'K':
 		row := row_cells(term.cy)
@@ -586,7 +683,148 @@ term_wheel :: proc(d: f32) {
 }
 
 // ---------------------------------------------------------------------------
+// Mouse: select, copy, open "file:line" links
+
+// A row by its number from the oldest history line (what term.sel counts in).
+@(private = "file")
+term_row :: proc(i: int) -> []Cell {
+	h := len(term.scrollback)
+	if i < 0 || i >= h + term.rows do return nil
+	return term.scrollback[i] if i < h else row_cells(i - h)
+}
+
+// {row, column} under the mouse; edge = nearest gap between cells (for selecting).
+term_cell_at :: proc(x, y: f32, edge := false) -> [2]int {
+	v := clamp(int((y - term.body.y) / app.line_h), 0, term.rows - 1)
+	c := (x - term.body.x) / app.cell_w + (0.5 if edge else 0)
+	return {len(term.scrollback) - term.view_off + v, clamp(int(c), 0, term.cols if edge else term.cols - 1)}
+}
+
+@(private = "file")
+sel_order :: proc() -> (a, z: [2]int) {
+	a, z = term.sel[0], term.sel[1]
+	if z[0] < a[0] || (z[0] == a[0] && z[1] < a[1]) do a, z = z, a
+	return
+}
+
+term_sel_text :: proc() -> string {
+	a, z := sel_order()
+	sb := strings.builder_make(context.temp_allocator)
+	for i in a[0] ..= z[0] {
+		row := term_row(i)
+		from := min(a[1] if i == a[0] else 0, len(row))
+		to := min(z[1] if i == z[0] else len(row), len(row))
+		line := strings.builder_make(context.temp_allocator)
+		for cl in row[from:max(to, from)] do if !cl.cont do strings.write_rune(&line, cl.r if cl.r != 0 else ' ')
+		// a row filled to the last cell was wrapped, not ended
+		full := len(row) > 0 && (row[len(row) - 1].r > ' ' || row[len(row) - 1].cont)
+		if i == z[0] || !full {
+			strings.write_string(&sb, strings.trim_right_space(strings.to_string(line)))
+			if i < z[0] do strings.write_byte(&sb, '\n')
+		} else {
+			strings.write_string(&sb, strings.to_string(line))
+		}
+	}
+	return strings.to_string(sb)
+}
+
+term_copy :: proc() {
+	if s := term_sel_text(); s != "" do plat_set_clipboard_text(s)
+}
+
+// The run of non-blank cells around a cell.
+@(private = "file")
+term_word :: proc(p: [2]int) -> (from, to: int) {
+	row := term_row(p[0])
+	if p[1] >= len(row) do return p[1], p[1]
+	from, to = p[1], p[1]
+	for from > 0 && (row[from - 1].r > ' ' || row[from - 1].cont) do from -= 1
+	for to < len(row) && (row[to].r > ' ' || row[to].cont) do to += 1
+	return
+}
+
+// "src/a.odin:12:3:", "src/a.odin(12:3)", "(a.ts:3:4)" -> path, line, column (1-based, 0 = none)
+parse_loc :: proc(tok: string) -> (path: string, line, col: int) {
+	t := strings.trim(strings.trim_left(tok, "("), "\"'`[]<>")
+	for sep in ([3]string{"(", ")", ","}) do t, _ = strings.replace_all(t, sep, ":", context.temp_allocator)
+	parts := strings.split(t, ":", context.temp_allocator)
+	path = parts[0]
+	if len(parts) > 1 do line, _ = strconv.parse_int(parts[1])
+	if len(parts) > 2 do col, _ = strconv.parse_int(parts[2])
+	return
+}
+
+@(private = "file")
+term_open_link :: proc(p: [2]int) {
+	from, to := term_word(p)
+	term.sel = {{p[0], from}, {p[0], to}}
+	path, line, col := parse_loc(term_sel_text())
+	term.sel = {}
+	if path == "" do return
+	if !strings.has_prefix(path, "/") { // relative to where the shell is now
+		cwd, err := os.read_link(fmt.tprintf("/proc/%d/cwd", term.pid), context.temp_allocator)
+		path = pj(cwd if err == nil else project_root, path)
+	}
+	if !os.exists(path) || os.is_dir(path) {
+		toast(fmt.tprintf("ファイルがありません: %s", path))
+		return
+	}
+	term.focus = false
+	goto_location(path, max(line - 1, 0), max(col - 1, 0), false)
+}
+
+term_mouse_down :: proc(ev: Ev, x, y: f32) {
+	if i, ok := term_tab_at(x, y); ok {
+		term_swap(i)
+		if ev.button == 2 do term_exited()
+		return
+	}
+	if !contains(term.body, x, y) do return
+	switch ev.button {
+	case 1:
+		p := term_cell_at(x, y)
+		if .Ctrl in ev.mods {
+			term_open_link(p)
+			return
+		}
+		switch ev.clicks {
+		case 2:
+			from, to := term_word(p)
+			term.sel = {{p[0], from}, {p[0], to}}
+		case 3:
+			term.sel = {{p[0], 0}, {p[0], term.cols}}
+		case:
+			term.sel = term_cell_at(x, y, true)
+			term.selecting = true
+		}
+	case 2:
+		term_paste(plat_get_clipboard_text())
+	case 3:
+		if app.mode == .Edit do menu_open(x, y, {
+			{label = "コピー", key = "Ctrl+Shift+C", run = term_copy},
+			{label = "貼り付け", key = "Ctrl+Shift+V", run = proc() {term_paste(plat_get_clipboard_text())}},
+			cmd_item("新しいターミナル", sep = true),
+			cmd_item("ターミナルを終了"),
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Drawing
+
+TERM_TAB_W :: 96
+
+@(private = "file")
+term_tab_rect :: proc(i: int) -> Rect {
+	S := app.S
+	return {term.rect.x + (32 + f32(i) * (TERM_TAB_W + 4)) * S, term.rect.y + 4 * S, TERM_TAB_W * S, (TERM_HEADER - 8) * S}
+}
+
+@(private = "file")
+term_tab_at :: proc(x, y: f32) -> (int, bool) {
+	for i in 0 ..< len(terms) do if contains(term_tab_rect(i), x, y) do return i, true
+	return 0, false
+}
 
 TERM_HEADER :: 28
 
@@ -599,7 +837,7 @@ term_h :: proc() -> f32 {
 
 term_layout :: proc() {
 	S := app.S
-	x0 := app.panel.w if app.panel_on else 0
+	x0 := panel_right()
 	h := term_h()
 	term.rect = {x0, app.status.y - h, app.W - x0, h}
 	term.body = {term.rect.x + 8 * S, term.rect.y + TERM_HEADER * S, term.rect.w - 16 * S, h - TERM_HEADER * S - 4 * S}
@@ -616,7 +854,18 @@ term_draw :: proc() {
 	bl := baseline(hr, app.ui - i32(S))
 	draw_glyph_c(r.x + 12 * S, bl, 0xf120, app.ui - i32(S), col("text.muted"))
 	shell := os.get_env("SHELL", context.temp_allocator)
-	text(r.x + 32 * S, bl, fmt.tprintf("ターミナル — %s", shell[strings.last_index_byte(shell, '/') + 1:]), app.ui - i32(S), col("text") if term.focus else col("text.muted"))
+	name := shell[strings.last_index_byte(shell, '/') + 1:]
+	for i in 0 ..< max(len(terms), 1) {
+		tr := term_tab_rect(i)
+		if i == term_i && len(terms) > 1 do rrect(tr, 4 * S, col("element.selected"))
+		else if contains(tr, app.mx, app.my) do rrect(tr, 4 * S, col("element.hover"))
+		text(tr.x + 8 * S, bl, fmt.tprintf("%d: %s", i + 1, name), app.ui - i32(S), col("text") if term.focus && i == term_i else col("text.muted"))
+	}
+	pr := term_tab_rect(max(len(terms), 1))
+	pr.w = 24 * S
+	if contains(pr, app.mx, app.my) do rrect(pr, 4 * S, col("element.hover"))
+	text(pr.x + 8 * S, bl, "+", app.ui - i32(S), col("text.muted"))
+	append(&status_buttons, Ui_Button{pr, term_new})
 	cx := r.x + r.w - 34 * S
 	cr := Rect{cx, r.y + 4 * S, 26 * S, hr.h - 8 * S}
 	if contains(cr, app.mx, app.my) do rrect(cr, 4 * S, col("element.hover"))
@@ -629,18 +878,10 @@ term_draw :: proc() {
 	cw, ch := app.cell_w, app.line_h
 	def_fg := col("text")
 	to_color :: proc(v: u32, def: Color) -> Color {return def if v == 0 else hex(v & 0xFFFFFF)}
+	sa, sz := sel_order()
 	for y in 0 ..< term.rows {
-		// rows from history when scrolled back
-		src: []Cell
-		hist := len(term.scrollback) - term.view_off + y
-		if term.view_off > 0 && hist < len(term.scrollback) {
-			if hist < 0 do continue
-			src = term.scrollback[hist]
-		} else {
-			gy := y - term.view_off
-			if gy < 0 || gy >= term.rows do continue
-			src = row_cells(gy)
-		}
+		n := len(term.scrollback) - term.view_off + y // history rows when scrolled back
+		src := term_row(n)
 		py := term.body.y + f32(y) * ch
 		for cl, x in src {
 			if x >= term.cols do break
@@ -650,6 +891,7 @@ term_draw :: proc() {
 			if cl.attr & ATTR_INV != 0 do fg, bg = (bg if bg != 0 else 0x01000000 | 0x0d1117), (fg if fg != 0 else 0x01e6edf3)
 			w := cw * (2 if cl.r != 0 && rune_width(cl.r) == 2 else 1)
 			if bg != 0 do fill({px, py, w, ch}, hex(bg & 0xFFFFFF))
+			if n >= sa[0] && n <= sz[0] && (n > sa[0] || x >= sa[1]) && (n < sz[0] || x < sz[1]) do fill({px, py, w, ch}, col("selection"))
 			if cl.r > ' ' do glyph(i32(px), i32(py + base_off), cl.r, app.fs, to_color(fg, def_fg))
 			if cl.attr & ATTR_UNDER != 0 do fill({px, py + ch - 3 * S, w, max(S, 1)}, to_color(fg, def_fg))
 		}
@@ -659,7 +901,7 @@ term_draw :: proc() {
 		py := term.body.y + f32(term.cy) * ch
 		if term.focus {
 			fill({px, py, cw, ch}, with_alpha(col("cursor"), 160))
-			plat_text_input(true, {i32(px / S), i32(py / S), 2, i32(ch / S)})
+			if app.mode == .Edit do plat_text_input(true, {i32(px / S), i32(py / S), 2, i32(ch / S)})
 		} else {
 			rrect({px, py, cw, ch}, 0, col("cursor"), ring = max(S, 1))
 		}

@@ -145,7 +145,7 @@ tab_menu :: proc(x, y: f32, tab: int) {
 		{label = "すべて閉じる", run = proc() {close_tabs(proc(i: int) -> bool {return true})}},
 		{label = "パスをコピー", run = proc() {plat_set_clipboard_text(menu.path)}, sep = true},
 		{label = "相対パスをコピー", run = proc() {plat_set_clipboard_text(rel_path(menu.path))}},
-		{label = "プロジェクトパネルで表示", run = proc() {app.panel_on = true; panel_reveal(menu.path)}, sep = true},
+		{label = "プロジェクトパネルで表示", run = proc() {app.panel_on, app.panel_mode = true, .Files; panel_reveal(menu.path)}, sep = true},
 		{label = "ファイルマネージャで表示", run = proc() {reveal_in_file_manager(menu.path)}},
 	}, app.bufs[tab].path, tab)
 }
@@ -165,7 +165,7 @@ editor_menu :: proc(x, y: f32) {
 		cmd_item("git: この変更を元に戻す"),
 		cmd_item("折りたたむ"),
 		cmd_item("展開する"),
-		{label = "プロジェクトパネルで表示", run = proc() {app.panel_on = true; panel_reveal(menu.path)}, sep = true},
+		{label = "プロジェクトパネルで表示", run = proc() {app.panel_on, app.panel_mode = true, .Files; panel_reveal(menu.path)}, sep = true},
 		{label = "外部ターミナルで開く", run = proc() {open_terminal(dir_of(menu.path))}},
 	}, b.path)
 }

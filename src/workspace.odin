@@ -13,8 +13,11 @@ git_branch: string
 git_status: map[string]u8 // abs path -> 'M' modified, 'A' added/untracked, 'D' deleted (dirs: worst child)
 
 git_status_refresh :: proc() {
+	if project_root == "" do return
 	for k in git_status do delete(k)
 	clear(&git_status)
+	for c in git_changes do delete(c.path)
+	clear(&git_changes)
 	delete(git_branch)
 	git_branch = ""
 	_, top, _, err := os.process_exec({command = {"git", "-C", project_root, "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"}}, context.temp_allocator)
@@ -23,19 +26,22 @@ git_status_refresh :: proc() {
 	if len(lines) < 2 do return
 	root := lines[0]
 	git_branch = strings.clone(lines[1])
-	_, out, _, serr := os.process_exec({command = {"git", "-C", project_root, "status", "--porcelain", "--untracked-files=all"}}, context.temp_allocator)
+	_, out, _, serr := os.process_exec({command = {"git", "-C", project_root, "status", "--porcelain", "-z", "--untracked-files=all"}}, context.temp_allocator)
 	if serr != nil do return
-	for l in strings.split_lines(string(out), context.temp_allocator) {
+	// -z: names come raw, not quoted / escaped (Japanese file names)
+	entries := strings.split(string(out), "\x00", context.temp_allocator)
+	for i := 0; i < len(entries); i += 1 {
+		l := entries[i]
 		if len(l) < 4 do continue
 		xy := l[:2]
 		p := l[3:]
-		if i := strings.index(p, " -> "); i >= 0 do p = p[i + 4:]
-		p = strings.trim(p, "\"")
+		if xy[0] == 'R' || xy[0] == 'C' do i += 1 // the old name follows
 		kind: u8 = 'M'
 		if xy == "??" || strings.contains_rune(xy, 'A') do kind = 'A'
 		else if strings.contains_rune(xy, 'D') do kind = 'D'
 		abs := pj(root, p)
 		git_status[strings.clone(abs)] = kind
+		append(&git_changes, Git_Change{strings.clone(abs), xy[0], xy[1]})
 		// mark parent folders up to the project root
 		for d := filepath.dir(abs); len(d) > len(project_root) && strings.has_prefix(d, project_root); d = filepath.dir(d) {
 			if d not_in git_status do git_status[strings.clone(d)] = 'M'
@@ -50,6 +56,176 @@ git_color :: proc(path: string, fallback: Color) -> Color {
 	case 'D': return col("deleted")
 	}
 	return fallback
+}
+
+// ---------------------------------------------------------------------------
+// Activity bar: the always-visible icon rail beside the project panel. Every
+// icon runs an existing command, so nothing here is a second implementation.
+
+ACTIVITY_W :: 44 // unscaled
+
+Activity :: enum {Files, Search, Git, Outline, AI, Terminal, Commands}
+
+activity_row :: proc(a: Activity) -> Rect {
+	S := app.S
+	r := app.activity
+	y := r.y + 8 * S + f32(int(a)) * 50 * S
+	if a == .Commands do y = r.y + r.h - 50 * S
+	return {r.x + 4 * S, y, r.w - 8 * S, 42 * S}
+}
+
+activity_at :: proc(x, y: f32) -> (Activity, bool) {
+	for a in Activity {
+		if contains(activity_row(a), x, y) do return a, true
+	}
+	return .Files, false
+}
+
+activity_tip :: proc(a: Activity) -> string {
+	switch a {
+	case .Files: return "プロジェクトパネル"
+	case .Search: return "プロジェクト内を検索"
+	case .Git: return "git"
+	case .Outline: return "アウトライン"
+	case .AI: return "AI パネル"
+	case .Terminal: return "ターミナル"
+	case .Commands: return "コマンドパレット"
+	}
+	return ""
+}
+
+activity_icon :: proc(a: Activity) -> rune {
+	switch a {
+	case .Files: return 0xf07c
+	case .Search: return 0xf002
+	case .Git: return 0xf126
+	case .Outline: return 0xf03a
+	case .AI: return 0xe6a9
+	case .Terminal: return 0xf120
+	case .Commands: return 0xf0c9
+	}
+	return 0xf15b
+}
+
+activity_active :: proc(a: Activity) -> bool {
+	switch a {
+	case .Files: return app.panel_on && app.panel_mode == .Files
+	case .Search: return app.mode == .Picker && app.pick_kind == .Search
+	case .Git: return app.panel_on && app.panel_mode == .Git
+	case .Outline: return app.panel_on && app.panel_mode == .Outline
+	case .AI: return app.panel_on && app.panel_mode == .AI
+	case .Terminal: return term.on
+	case .Commands: return app.mode == .Picker && app.pick_kind == .Commands
+	}
+	return false
+}
+
+activity_run :: proc(a: Activity) {
+	switch a {
+	case .Files:
+		if app.panel_on && app.panel_mode == .Files {
+			app.panel_on, app.panel_focus = false, false
+		} else {
+			app.panel_on, app.panel_mode, app.panel_focus, app.panel_scroll = true, .Files, false, 0
+		}
+	case .Search: open_search()
+	case .Git: git_panel_toggle()
+	case .Outline: outline_toggle()
+	case .AI: ai_toggle()
+	case .Terminal: term_toggle()
+	case .Commands: open_palette()
+	}
+}
+
+activity_click :: proc(x, y: f32) -> bool {
+	if app.activity.w <= 0 || !contains(app.activity, x, y) do return false
+	if a, ok := activity_at(x, y); ok do activity_run(a)
+	return true
+}
+
+draw_activity :: proc() {
+	if app.activity.w <= 0 do return
+	S := app.S
+	r := app.activity
+	size := app.ui + 2 * i32(S)
+	fill(r, col("toolbar.background"))
+	fill({r.x + r.w - 1, r.y, 1, r.h}, col("border"))
+	set_clip(r)
+	hovered, has_hover := activity_at(app.mx, app.my)
+	for a in Activity {
+		row := activity_row(a)
+		on, hot := activity_active(a), has_hover && a == hovered
+		if on do rrect(row, 6 * S, col("element.selected"))
+		else if hot do rrect(row, 6 * S, col("element.hover"))
+		if on do fill({r.x, row.y + 6 * S, 2 * S, row.h - 12 * S}, col("accent"))
+		c := with_alpha(col("text"), 210) if !on && !hot else (col("text") if hot else col("text.accent"))
+		icon := activity_icon(a)
+		sz := size
+		g := get_glyph(icon, sz, true)
+		if g.h > 0 {
+			n := i32(max(8, int(f32(sz) * f32(app.ui) / f32(g.h))))
+			if n != sz do g, sz = get_glyph(icon, n, true), n
+		}
+		ix := i32(row.x + (row.w - f32(g.adv)) / 2)
+		iy := i32(row.y + (row.h - f32(g.h)) / 2 + f32(g.top))
+		glyph(ix, iy, icon, sz, c, true)
+	}
+	reset_clip()
+	if has_hover {
+		label := activity_tip(hovered)
+		w := f32(text_width(label, app.ui, true)) + 20 * S
+		h := 26 * S
+		tr := activity_row(hovered)
+		tip := Rect{
+			min(r.x + r.w + 6 * S, app.W - w - 4 * S),
+			clamp(tr.y + (tr.h - h) / 2, r.y, r.y + r.h - h),
+			w, h,
+		}
+		popup(tip)
+		text(tip.x + 10 * S, baseline(tip, app.ui), label, app.ui, col("text"))
+	}
+}
+
+draw_start :: proc() {
+	S := app.S
+	r := app.editor
+	set_clip(r)
+	w := min(520 * S, r.w - 48 * S)
+	h := min(440 * S, r.h - 48 * S)
+	x, y := r.x + (r.w - w) / 2, r.y + (r.h - h) / 2
+	card := Rect{x, y, w, h}
+	rrect(card, 12 * S, col("panel.background"))
+	rrect(card, 12 * S, col("border"), max(S, 1))
+	text(x + 32 * S, y + 56 * S, "Seoritsu", app.ui * 3, col("text.accent"))
+	text(x + 32 * S, y + 88 * S, "Zed の設定と言語サーバーを使う、軽いコードエディタ", app.ui, col("text.muted"))
+	button :: proc(by, S, x, w: f32, icon: rune, label, hint: string, run: proc()) {
+		br := Rect{x + 32 * S, by, w - 64 * S, 44 * S}
+		if contains(br, app.mx, app.my) do rrect(br, 8 * S, col("element.hover"))
+		else do rrect(br, 8 * S, col("editor.background"))
+		rrect(br, 8 * S, col("border.variant"), max(S, 1))
+		draw_glyph_c(br.x + 14 * S, baseline(br, app.ui), icon, app.ui, col("text.accent"))
+		text(br.x + 40 * S, baseline(br, app.ui), label, app.ui, col("text"))
+		sz := app.ui - i32(S)
+		hw := f32(text_width(hint, sz, true))
+		text(br.x + br.w - hw - 14 * S, baseline(br, sz), hint, sz, col("text.muted"))
+		append(&status_buttons, Ui_Button{br, run})
+	}
+	by := y + 124 * S
+	button(by, S, x, w, 0xf07b, "フォルダを開く", "Ctrl+O", proc() {open_folder_prompt()})
+	button(by + 52 * S, S, x, w, 0xf15b, "ファイルを開く", "Ctrl+P", proc() {
+		if project_root == "" do open_file_prompt()
+		else do open_files_picker()
+	})
+	button(by + 104 * S, S, x, w, 0xf013, "最近のプロジェクト", "Ctrl+Alt+O", proc() {recent_picker()})
+	button(by + 156 * S, S, x, w, 0xf15b, "新しいファイル", "Ctrl+N", proc() {new_file_prompt()})
+	button(by + 208 * S, S, x, w, 0xf2d0, "新しいウィンドウ", "Ctrl+Shift+N", proc() {new_window()})
+	text(x + 32 * S, y + h - 24 * S, "Ctrl+Shift+P  コマンドパレット", app.ui - i32(S), col("text.muted"))
+	reset_clip()
+}
+
+// Editor and terminal start after the rail and the (optional) project panel.
+panel_right :: proc() -> f32 {
+	return app.panel.x + app.panel.w if app.panel_on else app.activity.w
 }
 
 // ---------------------------------------------------------------------------
@@ -77,7 +253,8 @@ draw_titlebar :: proc() {
 		append(&status_buttons, Ui_Button{br, run})
 		return w
 	}
-	x += title_button(x, 0, filepath.base(project_root), col("text"), recent_picker) + 4 * S
+	root_label := "Seoritsu" if project_root == "" else filepath.base(project_root)
+	x += title_button(x, 0, root_label, col("text"), recent_picker) + 4 * S
 	if git_branch != "" do title_button(x, 0xe725, git_branch, col("text.muted"), branch_picker)
 	// window close (no server-side decorations on tiling compositors)
 	cx := r.w - 40 * S
@@ -130,6 +307,7 @@ panel_focus_toggle :: proc() {
 
 // Expands the folders above path and selects its row.
 panel_reveal :: proc(path: string) {
+	if app.panel_mode != .Files do return // the other tabs use panel_sel / panel_scroll for their own rows
 	for d := filepath.dir(path); len(d) > len(project_root) && strings.has_prefix(d, project_root); d = filepath.dir(d) {
 		if !app.expanded[d] do app.expanded[strings.clone(d)] = true
 	}
@@ -139,6 +317,7 @@ panel_reveal :: proc(path: string) {
 }
 
 panel_scroll_to_sel :: proc() {
+	if app.panel.h == 0 do return // before the first layout there is no height to scroll in
 	rh := PANEL_ROW * app.S
 	y := f32(app.panel_sel) * rh
 	if y < app.panel_scroll do app.panel_scroll = y
@@ -161,6 +340,18 @@ panel_target_dir :: proc() -> string {
 }
 
 panel_key :: proc(ev: Ev) {
+	if app.panel_mode == .AI {
+		ai.splash = 0 // any key skips the animation
+		switch ev.key {
+		case K_ESCAPE: app.panel_focus = false
+		case K_RETURN, K_KP_ENTER: ai_prompt()
+		}
+		return
+	}
+	if app.panel_mode == .Git {
+		git_panel_key(ev)
+		return
+	}
 	if app.panel_mode == .Outline { // ↑↓ walk the symbols, Enter jumps
 		n := len(outline.items)
 		switch ev.key {
@@ -351,9 +542,9 @@ terminal_pref_path :: proc() -> string {
 // The saved choice if it is still installed, else the first installed one.
 terminal_app :: proc() -> string {
 	if data, err := os.read_entire_file(terminal_pref_path(), context.temp_allocator); err == nil {
-		if p := find_in_path(strings.trim_space(string(data))); p != "" do return p
+		if p := find_app(strings.trim_space(string(data))); p != "" do return p
 	}
-	for t in TERMINALS do if p := find_in_path(t); p != "" do return p
+	for t in TERMINALS do if p := find_app(t); p != "" do return p
 	return ""
 }
 
@@ -363,14 +554,17 @@ open_terminal :: proc(dir := "") {
 		toast("ターミナルアプリが見つかりません")
 		return
 	}
-	spawn_detached({term}, dir if dir != "" else project_root)
+	cwd := dir if dir != "" else project_root
+	// kuraokami starts in the home folder or brings a closed window back unless it is told where
+	if filepath.base(term) == "kuraokami" && cwd != "" do spawn_detached({term, "--working-directory", cwd}, cwd)
+	else do spawn_detached({term}, cwd)
 }
 
 choose_terminal :: proc() {
 	items := make([dynamic]Pick)
 	cur := filepath.base(terminal_app())
 	for t in TERMINALS {
-		if find_in_path(t) == "" do continue
+		if find_app(t) == "" do continue
 		append(&items, Pick{label = strings.clone(t), detail = strings.clone("使用中" if t == cur else ""), path = strings.clone(t)})
 	}
 	picker_open(.Terminal, "ターミナルアプリを選ぶ…", items)

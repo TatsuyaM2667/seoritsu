@@ -69,6 +69,7 @@ session_path :: proc() -> string {
 }
 
 session_save :: proc() {
+	if project_root == "" do return
 	sb := strings.builder_make(context.temp_allocator)
 	fmt.sbprintf(&sb, "%d\n", app.active)
 	for b in all_bufs() {
@@ -81,6 +82,7 @@ session_save :: proc() {
 }
 
 session_restore :: proc() {
+	if project_root == "" do return
 	data, err := os.read_entire_file(session_path(), context.temp_allocator)
 	if err != nil do return
 	lines := strings.split_lines(string(data), context.temp_allocator)
@@ -283,17 +285,22 @@ buffer_hunks :: proc(b: ^Buffer) -> (hunks: [dynamic]Hunk, ok: bool) {
 	return hunks, true
 }
 
+hunk_at :: proc(hunks: []Hunk, l: int) -> (Hunk, bool) {
+	for h in hunks {
+		hit := l >= h.new_start && l < h.new_start + h.new_n
+		if h.new_n == 0 do hit = l == h.new_start || l == h.new_start - 1 // the deleted-lines wedge
+		if hit do return h, true
+	}
+	return {}, false
+}
+
 git_revert_hunk :: proc(b: ^Buffer) {
 	hunks, ok := buffer_hunks(b)
 	if !ok {
 		toast("git の前の版がありません (新しいファイルか、リポジトリの外です)")
 		return
 	}
-	l := b.cur.line
-	for h in hunks {
-		hit := l >= h.new_start && l < h.new_start + h.new_n
-		if h.new_n == 0 do hit = l == h.new_start || l == h.new_start - 1 // the deleted-lines wedge
-		if !hit do continue
+	if h, found := hunk_at(hunks[:], b.cur.line); found {
 		old := strings.join(h.old, "\n", context.temp_allocator)
 		last := len(b.lines) - 1
 		a, z: Pos
@@ -321,4 +328,62 @@ git_revert_hunk :: proc(b: ^Buffer) {
 		return
 	}
 	toast("カーソルの行に git の変更はありません")
+}
+
+// ---------------------------------------------------------------------------
+// Next / previous diagnostic (F8), with its message
+
+goto_diag :: proc(b: ^Buffer, dir: int) {
+	if len(b.diags) == 0 {
+		toast("診断はありません")
+		return
+	}
+	// servers list them in any order: the nearest one past the caret, else wrap to the far end
+	near, far := -1, 0
+	for d, i in b.diags {
+		ahead := lt(b.cur, d.a) if dir > 0 else lt(d.a, b.cur)
+		closer :: proc(a, b: Pos, dir: int) -> bool {return lt(a, b) if dir > 0 else lt(b, a)}
+		if ahead && (near < 0 || closer(d.a, b.diags[near].a, dir)) do near = i
+		if closer(d.a, b.diags[far].a, dir) do far = i
+	}
+	d := b.diags[near if near >= 0 else far]
+	clear(&b.extra)
+	go(b, d.a, false)
+	scroll_center(b, b.cur)
+	app.hover_pos = b.cur
+	show_hover(d.message)
+}
+
+// ---------------------------------------------------------------------------
+// Completion without a language server: words near the caret that start like the typed one
+
+buffer_words :: proc(b: ^Buffer) -> bool {
+	a, _ := word_at(b, b.cur)
+	prefix := string(b.lines[b.cur.line][a.col:b.cur.col])
+	if len(prefix) < 2 do return false
+	low := strings.to_lower(prefix, context.temp_allocator)
+	seen := make(map[string]bool, context.temp_allocator)
+	list := make([dynamic]Completion_Item)
+	// shortcut: only 2000 lines each way, so typing stays instant in huge files
+	for l in max(b.cur.line - 2000, 0) ..< min(b.cur.line + 2000, len(b.lines)) {
+		s := line_str(b, l)
+		for i := 0; i < len(s); {
+			if !is_word_byte(s[i]) {
+				i += 1
+				continue
+			}
+			j := i
+			for j < len(s) && is_word_byte(s[j]) do j += 1
+			w := s[i:j]
+			if len(w) > len(prefix) && !(l == a.line && i == a.col) && !seen[w] && strings.has_prefix(strings.to_lower(w, context.temp_allocator), low) {
+				seen[w] = true
+				label := strings.clone(w)
+				append(&list, Completion_Item{label = label, insert = strings.clone(w), filter = label, sort = label})
+			}
+			i = j
+		}
+	}
+	if len(list) == 0 do return false
+	set_completions(list)
+	return true
 }

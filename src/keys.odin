@@ -3,7 +3,6 @@ package main
 // Commands and key bindings. One table drives both the keyboard and the command
 // palette (Ctrl+Shift+P), so every command is reachable and shows its shortcut.
 
-import "core:fmt"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -19,15 +18,24 @@ Cmd :: struct {
 
 K_F12 :: 0xffc9
 K_F2_ :: 0xffbf
+K_F7 :: 0xffc4
+K_F8 :: 0xffc5
 
 // key event being handled (each_caret callbacks can't capture it)
 kev: Ev
 
 COMMANDS := [?]Cmd {
 	// files / view
-	{"ファイルを開く", 'p', {.Ctrl}, proc(b: ^Buffer) {open_files_picker()}, false},
+	{"ファイルを開く", 'p', {.Ctrl}, proc(b: ^Buffer) {
+		if project_root == "" do open_file_prompt()
+		else do open_files_picker()
+	}, false},
+	{"ファイルを開く (パスを入力)", 0, {}, proc(b: ^Buffer) {open_file_prompt()}, false},
+	{"新しいウィンドウ", 'n', {.Ctrl, .Shift}, proc(b: ^Buffer) {new_window()}, false},
+	{"このフォルダを新しいウィンドウで開く", 0, {}, proc(b: ^Buffer) {if project_root != "" do new_window(project_root)}, false},
 	{"コマンドパレット", 'p', {.Ctrl, .Shift}, proc(b: ^Buffer) {open_palette()}, false},
 	{"プロジェクト内を検索", 'f', {.Ctrl, .Shift}, proc(b: ^Buffer) {open_search()}, false},
+	{"プロジェクト内を置換", 'h', {.Ctrl, .Shift}, proc(b: ^Buffer) {open_search()}, false},
 	{"保存", 's', {.Ctrl}, proc(b: ^Buffer) {save(b)}, true},
 	{"すべて保存", 's', {.Ctrl, .Alt}, proc(b: ^Buffer) {for x in all_bufs() do if x.dirty do save(x)}, false},
 	{"右に分割", '\\', {.Ctrl}, proc(b: ^Buffer) {split_right()}, false},
@@ -39,9 +47,18 @@ COMMANDS := [?]Cmd {
 	{"前のタブ", K_ISO_LEFT_TAB, {.Ctrl, .Shift}, proc(b: ^Buffer) {cycle_tab(-1)}, false},
 	{"プロジェクトパネルの表示切替", 'b', {.Ctrl}, proc(b: ^Buffer) {app.panel_on = !app.panel_on; app.panel_focus = false}, false},
 	{"アウトラインの表示切替", 'b', {.Ctrl, .Shift}, proc(b: ^Buffer) {outline_toggle()}, false},
+	{"git パネルの表示切替", 'g', {.Ctrl, .Shift}, proc(b: ^Buffer) {git_panel_toggle()}, false},
+	{"AIパネルの表示切替", 'a', {.Ctrl, .Alt}, proc(b: ^Buffer) {ai_toggle()}, false},
+	{"AI: 質問する", 'i', {.Ctrl, .Alt}, proc(b: ^Buffer) {ai_show(); ai_prompt()}, false},
+	{"AI: 停止", 0, {}, proc(b: ^Buffer) {ai_stop()}, false},
+	{"AI: 新しい会話", 0, {}, proc(b: ^Buffer) {ai_new()}, false},
+	{"AI: 使う AI を選ぶ", 0, {}, proc(b: ^Buffer) {ai_choose()}, false},
 	{"プロジェクトパネルにフォーカス", 'e', {.Ctrl, .Shift}, proc(b: ^Buffer) {term.focus = false; panel_focus_toggle()}, false},
 	{"ターミナルの表示切替", '`', {.Ctrl}, proc(b: ^Buffer) {term_toggle()}, false},
-	{"外部ターミナルを開く", 0, {}, proc(b: ^Buffer) {open_terminal()}, false},
+	{"新しいターミナル", '~', {.Ctrl, .Shift}, proc(b: ^Buffer) {term_new()}, false},
+	{"次のターミナル", 0, {}, proc(b: ^Buffer) {term_cycle(1)}, false},
+	{"ターミナルを終了", 0, {}, proc(b: ^Buffer) {if term.alive do term_exited()}, false},
+	{"外部ターミナルを開く", 't', {.Ctrl, .Alt}, proc(b: ^Buffer) {open_terminal()}, false},
 	{"ターミナルアプリを選ぶ", 0, {}, proc(b: ^Buffer) {choose_terminal()}, false},
 	{"新しいファイル", 'n', {.Ctrl}, proc(b: ^Buffer) {new_file_prompt()}, false},
 	{"フォルダを開く", 'o', {.Ctrl}, proc(b: ^Buffer) {open_folder_prompt()}, false},
@@ -51,9 +68,14 @@ COMMANDS := [?]Cmd {
 	{"すべてのタブを閉じる", 0, {}, proc(b: ^Buffer) {close_tabs(proc(i: int) -> bool {return true})}, false},
 	{"ブランチを切り替え", 0, {}, proc(b: ^Buffer) {branch_picker()}, false},
 	{"git: すべてステージしてコミット", 0, {}, proc(b: ^Buffer) {git_commit_prompt()}, false},
+	{"git: ステージ済みをコミット", 0, {}, proc(b: ^Buffer) {git_commit_staged_prompt()}, false},
 	{"git: プッシュ", 0, {}, proc(b: ^Buffer) {git_push()}, false},
 	{"git: プル", 0, {}, proc(b: ^Buffer) {git_pull()}, false},
 	{"git: この変更を元に戻す", 0, {}, proc(b: ^Buffer) {git_revert_hunk(b)}, true},
+	{"git: 次の変更へ", K_F7, {}, proc(b: ^Buffer) {goto_change(b, 1)}, true},
+	{"git: 前の変更へ", K_F7, {.Shift}, proc(b: ^Buffer) {goto_change(b, -1)}, true},
+	{"git: 変更前を表示", 0, {}, proc(b: ^Buffer) {git_show_old(b)}, true},
+	{"git: この行の blame", 0, {}, proc(b: ^Buffer) {git_blame_line(b)}, true},
 	{"ミニマップの表示切替", 'm', {.Ctrl, .Alt}, proc(b: ^Buffer) {app.minimap = !app.minimap}, false},
 	{"折り返しの切替", 'z', {.Alt}, proc(b: ^Buffer) {app.wrap = !app.wrap; if b != nil do ensure_visible(b)}, false},
 	{"折りたたむ", '{', {.Ctrl, .Shift}, proc(b: ^Buffer) {fold_here(b)}, true},
@@ -114,8 +136,10 @@ COMMANDS := [?]Cmd {
 	{"コードアクション", '.', {.Ctrl}, proc(b: ^Buffer) {if !lsp_code_actions(b) do no_server()}, true},
 	{"ファイル内のシンボル", 'o', {.Ctrl, .Shift}, proc(b: ^Buffer) {if !lsp_symbols(b) do no_server()}, true},
 	{"診断の一覧", 'm', {.Ctrl, .Shift}, proc(b: ^Buffer) {diagnostics_picker(b)}, true},
+	{"次の診断へ", K_F8, {}, proc(b: ^Buffer) {goto_diag(b, 1)}, true},
+	{"前の診断へ", K_F8, {.Shift}, proc(b: ^Buffer) {goto_diag(b, -1)}, true},
 	{"ホバー情報", 'k', {.Ctrl}, proc(b: ^Buffer) {app.hover_pos = b.cur; lsp_hover(b, b.cur)}, true},
-	{"補完", ' ', {.Ctrl}, proc(b: ^Buffer) {if !lsp_completion(b) do no_server()}, true},
+	{"補完", ' ', {.Ctrl}, proc(b: ^Buffer) {if !lsp_completion(b) && !buffer_words(b) do toast("補完の候補がありません")}, true},
 	{"引数のヒント", ' ', {.Ctrl, .Shift}, proc(b: ^Buffer) {lsp_signature(b)}, true},
 }
 
@@ -134,6 +158,8 @@ key_label :: proc(c: Cmd) -> string {
 	case K_LEFT: strings.write_string(&sb, "←")
 	case K_RIGHT: strings.write_string(&sb, "→")
 	case K_F3: strings.write_string(&sb, "F3")
+	case K_F7: strings.write_string(&sb, "F7")
+	case K_F8: strings.write_string(&sb, "F8")
 	case K_F12: strings.write_string(&sb, "F12")
 	case K_F2_: strings.write_string(&sb, "F2")
 	case K_RETURN: strings.write_string(&sb, "Enter")
@@ -167,6 +193,10 @@ on_key :: proc(ev: Ev) {
 		switch {
 		case ev.key == '`' && ev.mods == {.Ctrl}: term_toggle()
 		case ev.key == 'p' && ev.mods == {.Ctrl, .Shift}: open_palette()
+		case ev.key == '~' && ev.mods == {.Ctrl, .Shift}: term_new()
+		case ev.key == K_PAGEUP && ev.mods == {.Ctrl}: term_cycle(-1)
+		case ev.key == K_PAGEDOWN && ev.mods == {.Ctrl}: term_cycle(1)
+		case ev.key == 'c' && ev.mods == {.Ctrl, .Shift}: term_copy()
 		case ev.key == 'v' && ev.mods == {.Ctrl, .Shift}: term_paste(plat_get_clipboard_text())
 		case: term_key(ev)
 		}
@@ -282,10 +312,11 @@ after_typing :: proc(b: ^Buffer, s: string) {
 	}
 	if s == ")" do app.sig = ""
 	srv := lsp_for(b)
-	if srv == nil || !srv.ready do return
-	trigger := slice.contains(srv.triggers[:], s)
+	live := srv != nil && srv.ready
+	trigger := live && slice.contains(srv.triggers[:], s)
 	if trigger || (is_word_byte(s[0]) && !app.comp_on) {
-		lsp_completion(b)
+		if live do lsp_completion(b)
+		else if b.lang != nil && b.lang.line_comment != "" do buffer_words(b) // code only: in prose Enter must stay a line break
 	} else if app.comp_on {
 		if is_word_byte(s[0]) do filter_completions()
 		else do app.comp_on = false
@@ -404,6 +435,7 @@ start_input :: proc(b: ^Buffer, m: Mode) {
 field_buf :: proc() -> ^[dynamic]u8 {return &app.input2 if app.mode == .Replace && app.field == 1 else &app.input}
 
 mode_key :: proc(ev: Ev, b: ^Buffer) {
+	if find_toggle_key(ev) do return
 	f := field_buf()
 	changed := false
 	switch ev.key {
@@ -473,7 +505,8 @@ submit_input :: proc(b: ^Buffer, mods: Mods) {
 	q := string(app.input[:])
 	switch app.mode {
 	case .Picker:
-		picker_choose(app.sel_idx)
+		if app.pick_kind == .Search && .Ctrl in mods do project_replace_prompt(q)
+		else do picker_choose(app.sel_idx)
 	case .Find:
 		if b != nil do find_next(b, .Shift in mods)
 	case .Replace:
@@ -510,34 +543,4 @@ submit_input :: proc(b: ^Buffer, mods: Mods) {
 		if prompt.submit != nil do prompt.submit(q)
 	case .Edit:
 	}
-}
-
-replace_one :: proc(b: ^Buffer) {
-	needle := strings.to_lower(string(app.input[:]), context.temp_allocator)
-	if needle == "" do return
-	if has_sel(b) && strings.to_lower(text_range(b, b.anchor, b.cur), context.temp_allocator) == needle {
-		go(b, replace(b, b.anchor, b.cur, string(app.input2[:])), false)
-	}
-	find_next(b, false)
-}
-
-replace_all :: proc(b: ^Buffer) {
-	needle := strings.to_lower(string(app.input[:]), context.temp_allocator)
-	if needle == "" do return
-	with := string(app.input2[:])
-	n := 0
-	// bottom-up so earlier matches keep their positions; one undo step
-	for l := len(b.lines) - 1; l >= 0; l -= 1 {
-		low := strings.to_lower(line_str(b, l), context.temp_allocator)
-		end := len(low)
-		for {
-			j := strings.last_index(low[:end], needle)
-			if j < 0 do break
-			replace(b, {l, j}, {l, j + len(needle)}, with, merge = n > 0)
-			n += 1
-			end = j
-		}
-	}
-	b.cur, b.anchor = clamp_pos(b, b.cur), clamp_pos(b, b.cur)
-	toast(fmt.tprintf("%d 件置換しました", n))
 }

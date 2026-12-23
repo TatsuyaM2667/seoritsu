@@ -84,9 +84,10 @@ Glyph :: struct {
 	px:                   []u8,
 }
 
-// chain[0] = code font, chain[1] = UI font; each: main, CJK fallback, icon font
+// chain[0] = code font, chain[1] = UI font, chain[2] = serif for big titles (opened when first used);
+// each: main, CJK fallback, icon font
 @(private = "file") lib: FT_Library
-@(private = "file") chain: [2][3]FT_Face
+@(private = "file") chain: [3][3]FT_Face
 @(private = "file") face_size: map[FT_Face]i32
 @(private = "file") cache: map[u64]Glyph
 
@@ -151,13 +152,25 @@ set_size :: proc(face: FT_Face, size: i32) {
 	}
 }
 
-get_glyph :: proc(r: rune, size: i32, ui := false) -> Glyph {
-	key := u64(r) | u64(size) << 32 | (u64(1) << 63 if ui else 0)
+get_glyph :: proc(r: rune, size: i32, ui := false) -> Glyph {return font_glyph(1 if ui else 0, r, size)}
+
+serif_glyph :: proc(r: rune, size: i32) -> Glyph {
+	@(static) opened: bool
+	if !opened {
+		opened, chain[2] = true, chain[1]
+		if f := fc_match("Noto Serif,DejaVu Serif,serif"); f != nil do chain[2][0] = f
+	}
+	return font_glyph(2, r, size)
+}
+
+@(private = "file")
+font_glyph :: proc(font: int, r: rune, size: i32) -> Glyph {
+	key := u64(r) | u64(size) << 32 | u64(font) << 62
 	if g, ok := cache[key]; ok do return g
 	// the cache lives for the whole process, whatever allocator the caller runs under
 	context.allocator = runtime.heap_allocator()
 	g: Glyph
-	faces := &chain[1 if ui else 0]
+	faces := &chain[font]
 	pick: FT_Face
 	idx: c.uint
 	for f in faces {

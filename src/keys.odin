@@ -51,6 +51,7 @@ COMMANDS := [?]Cmd {
 	{"AIパネルの表示切替", 'a', {.Ctrl, .Alt}, proc(b: ^Buffer) {ai_toggle()}, false},
 	{"AI: 質問する", 'i', {.Ctrl, .Alt}, proc(b: ^Buffer) {ai_show(); ai_prompt()}, false},
 	{"AI: 停止", 0, {}, proc(b: ^Buffer) {ai_stop()}, false},
+	{"AI: 直前の変更を元に戻す", 0, {}, proc(b: ^Buffer) {ai_undo_edits()}, false},
 	{"AI: 新しい会話", 0, {}, proc(b: ^Buffer) {ai_new()}, false},
 	{"AI: 使う AI を選ぶ", 0, {}, proc(b: ^Buffer) {ai_choose()}, false},
 	{"プロジェクトパネルにフォーカス", 'e', {.Ctrl, .Shift}, proc(b: ^Buffer) {term.focus = false; panel_focus_toggle()}, false},

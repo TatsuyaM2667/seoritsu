@@ -35,8 +35,10 @@ Wayland・描画層は Ame-FileManager（`~/AmeFileManger/src/gui/`）から複�
   （Kuraokami があれば `kuraokami --shell`、なければ $SHELL。256 色/トゥルーカラー・全画面アプリ・日本語の全角幅に対応）。外部ターミナルは Ctrl+Alt+T。
   複数のターミナル（タブ）、マウスで選択してコピー、`src/a.odin:12:3` のような表示を Ctrl+クリックで開く
 - **AI パネル**：手元の `claude` / `opencode` / `agy` に質問（パネル下の名前をクリックで切替、会話は続きから）。
-  開いているファイル名・行・選択範囲（16 KB まで）と、AI が読んだファイルは、その AI の提供元に送られます。
-  読み取り専用で、編集もコマンドの実行もせず、プロジェクト側のフック・プラグイン・MCP も動かしません。
+  コードの変更も頼めます。変更はエディタがタブの中で行い、未保存のまま残すので（Zed の `autosave` が有効なら通常どおり保存）、
+  Ctrl+Z か「AI: 直前の変更を元に戻す」で戻せます。変更できるのはプロジェクトの中だけで、`.git` は対象外です。
+  AI のコマンド自体は読み取り専用で動かし、コマンドの実行はさせず、プロジェクト側のフック・プラグイン・MCP も動かしません。
+  開いているファイル名・行・選択範囲（16 KB まで）・未保存のファイルの内容（24 KB まで）と、AI が読んだファイルは、その AI の提供元に送られます。
   `agy` だけはプロジェクトの外のファイルも読めるため（ホームの隠しフォルダは拒否）、信頼できないリポジトリでは claude か opencode を。
   起動アニメーションは [Kuraokami](https://kuraokami.pages.dev/) から移植（クリックで飛ばせます）。ロゴと製品名は各社の商標です
 - **折り返し・折りたたみ**：Zed の `soft_wrap` 設定を読む。折りたたみはインデント単位で、セッションに保存される
@@ -88,7 +90,17 @@ Wayland・描画層は Ame-FileManager（`~/AmeFileManger/src/gui/`）から複�
 | Ctrl+Alt+A / Ctrl+Alt+I | AI パネル / AI に質問 |
 | Ctrl+Alt+T | 外部ターミナルをプロジェクトのフォルダで開く（kuraokami → ghostty → foot … の順。パレットの「ターミナルアプリを選ぶ」で変更） |
 
+## インストール
+
+Arch Linux（AUR）：
+
+```sh
+yay -S seoritsu-git
+```
+
 ## ビルド
+
+Odin・Zig・clang と、wayland / libxkbcommon / freetype2 の開発ファイルが必要。
 
 ```sh
 ./build.sh        # ./seoritsu
@@ -97,3 +109,8 @@ Wayland・描画層は Ame-FileManager（`~/AmeFileManger/src/gui/`）から複�
 ```
 
 終了時やフォーカスが外れた時、Zed の `autosave` が有効なら保存。無効なら未保存分を `<ファイル>.unsaved` に書き出す。
+
+## ライセンス
+
+GPL-3.0-or-later（[LICENSE](LICENSE)）。同梱の tree-sitter は MIT（`third_party/tree-sitter/LICENSE`）。
+AI のロゴと製品名は各社の商標で、Seoritsu は各社と提携していません。

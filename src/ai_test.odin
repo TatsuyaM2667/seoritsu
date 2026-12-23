@@ -233,3 +233,79 @@ splash_frames :: proc(t: ^testing.T) {
 		testing.expectf(t, n > 200, "%v logo has %v pixels", kind, n)
 	}
 }
+
+// Changes written in an answer: made in the buffers, one undo step per file, only where allowed.
+@(test)
+ai_edits :: proc(t: ^testing.T) {
+	dir, old := test_env()
+	defer test_env_end(dir, old)
+	ai_reset(.Claude, dir)
+	ai_edit_reset()
+	put :: proc(name, text: string) {_ = os.write_entire_file(pj(project_root, name), transmute([]u8)text)}
+	put("a.txt", "one\ntwo\nthree\nsame\nsame\n")
+	put("keep.txt", "mine")
+	os.make_directory_all(pj(project_root, ".git"))
+	os.make_directory_all(pj(dir, "outside"))
+	_ = os.symlink(pj(dir, "outside"), pj(project_root, "link"))
+	_ = os.symlink(pj(project_root, ".git"), pj(project_root, "g"))
+	_ = os.symlink(pj(dir, "outside/new.txt"), pj(project_root, "dangling"))
+
+	for p in ([?]string{"a.txt", "./new/deep/b.txt", pj(project_root, "a.txt")}) {
+		_, ok := ai_target(p)
+		testing.expectf(t, ok, "%s is allowed", p)
+	}
+	for p in ([?]string{"", ".", "../outside/x", "/etc/passwd", ".git/config", "sub/.git/hooks/x", "link/x", "g/config", "dangling"}) {
+		_, ok := ai_target(p)
+		testing.expectf(t, !ok, "%s is refused", p)
+	}
+
+	// paths from the root of the repository "proj" is a folder of
+	from_repo, _ := ai_target("proj/a.txt")
+	testing.expect_value(t, from_repo, pj(project_root, "a.txt"))
+	from_repo, _ = ai_target("proj/fresh.txt")
+	testing.expect_value(t, from_repo, pj(project_root, "fresh.txt"))
+
+	a := open_file(pj(project_root, "a.txt"))
+	keep := open_file(pj(project_root, "keep.txt"))
+	a.cur, a.anchor = {2, 3}, {2, 3} // after "thr"
+	answer_text := "Sure:\n<<<<<<< a.txt\ntwo\n=======\nTWO\n2\n>>>>>>>\n\n<<<<<<< a.txt\none\n=======\n>>>>>>>\n" +
+		"<<<<<<< new/b.md\n=======\n# hi\n```\ncode\n```\n>>>>>>>\n" +
+		"<<<<<<< a.txt\nsame\n=======\nx\n>>>>>>>\n<<<<<<< a.txt\nnope\n=======\nx\n>>>>>>>\n<<<<<<< ../outside/x\n=======\nx\n>>>>>>>\n<<<<<<< a.txt\nthree\n=======\ncut off"
+	testing.expect_value(t, len(ai_parse_edits(answer_text)), 6)
+	report := ai_apply(answer_text)
+	testing.expect_value(t, buffer_text(a), "TWO\n2\nthree\nsame\nsame\n")
+	testing.expect_value(t, a.cur, Pos{2, 3}) // still in "three"
+	testing.expect(t, a.dirty, "not saved")
+	testing.expect_value(t, file(project_root, "a.txt"), "one\ntwo\nthree\nsame\nsame\n")
+	nb := find_buffer(pj(project_root, "new/b.md"))
+	testing.expect(t, nb != nil && buffer_text(nb) == "# hi\n```\ncode\n```\n", "new file")
+	testing.expect(t, cur_buf() == keep, "the file being edited stays in front")
+	testing.expect(t, strings.has_prefix(report, "✓ 3 か所を変更しました (未保存): a.txt, new/b.md"), report)
+	for s in ([?]string{"2 か所にあり", "見つかりません", "../outside/x: プロジェクトの外"}) do testing.expect(t, strings.contains(report, s), s)
+	testing.expect(t, !os.exists(pj(dir, "outside/x")), "nothing outside")
+	testing.expect(t, strings.contains(ai_question("q"), "a.txt is not saved; use this text, not the file on disk]\nTWO"), "the AI gets the unsaved text")
+
+	ai_undo_edits()
+	testing.expect_value(t, buffer_text(a), "one\ntwo\nthree\nsame\nsame\n")
+	testing.expect(t, !a.dirty && buffer_text(nb) == "", "one step takes everything back")
+	ai_apply("<<<<<<< a.txt\ntwo\n=======\nTWO\n>>>>>>>")
+	replace(a, {0, 0}, {0, 0}, "typed ")
+	ai_undo_edits()
+	testing.expect_value(t, buffer_text(a), "typed one\nTWO\nthree\nsame\nsame\n") // edited since: left alone
+
+	// through a real answer: applied when it is complete, not when it breaks off
+	BLOCK :: `echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"<<<<<<< keep.txt\nmine\n=======\nyours\n>>>>>>>\n"}}}'`
+	test_exe(dir, "claude", BLOCK)
+	ai_submit("q")
+	answer()
+	testing.expect_value(t, buffer_text(keep), "mine")
+	test_exe(dir, "claude", BLOCK + "\n" + `echo '{"type":"result","subtype":"success","session_id":"s"}'`)
+	ai_submit("q")
+	testing.expect(t, strings.contains(answer(), "✓ 1 か所を変更しました"), "summary in the panel")
+	testing.expect_value(t, buffer_text(keep), "yours")
+	testing.expect(t, strings.contains(ai_question("q"), "[Result of your last changes: ✓"), "and for the AI")
+	ai_clear()
+	ai_edit_reset()
+	app.bufs, app.files, app.tree = nil, nil, nil
+	app.panel_on, app.panel_mode = false, .Files
+}

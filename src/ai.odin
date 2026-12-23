@@ -2,7 +2,7 @@ package main
 
 // AI panel: questions go to the user's own AI command (claude / opencode / agy, already logged in),
 // one process per question, the answer streams back as JSON lines. Read-only on purpose: it can look
-// at the project's files but not run commands or edit. None of the three asks whether the folder is
+// at the project's files but not run commands or write; changes are made by the editor (ai_edit.odin). None of the three asks whether the folder is
 // trusted when it runs like this, so the project's own settings, hooks, plugins and MCP servers must
 // not be loaded either (checked against a repository with hostile ones, see ai_command).
 
@@ -44,9 +44,12 @@ ai: struct {
 	max_scroll: f32,
 	splash:     i64, // ticks_ms when the launch animation started, 0 = not playing
 	greeted:    bool, // it has played for this conversation
+	done:       bool, // the answer arrived completely
+	report:     string, // what became of its last changes, told with the next question
 }
 
 AI_MAX_SELECTION :: 16 * 1024 // well below a pipe's buffer, so writing the question never blocks the window
+AI_MAX_UNSAVED :: 24 * 1024 // bytes of unsaved files sent along
 AI_MAX_FILES :: 24 * 1024 // bytes of file names given to agy
 
 ai_pref_path :: proc() -> string {return pj(state_dir(), "ai")}
@@ -90,7 +93,8 @@ ai_clear :: proc() {
 	for m in ai.items do delete(m.text)
 	clear(&ai.items)
 	delete(ai.session)
-	ai.session, ai.splash, ai.greeted = "", 0, false
+	delete(ai.report)
+	ai.session, ai.report, ai.splash, ai.greeted = "", "", 0, false
 }
 
 ai_new :: proc() {
@@ -123,9 +127,10 @@ ai_prompt :: proc() {
 ai_question :: proc(q: string) -> string {
 	sb := strings.builder_make(context.temp_allocator)
 	if ai.session == "" {
-		strings.write_string(&sb, "[You answer inside a narrow side panel of a code editor. Be brief, write plain text, put code in fenced blocks. You can read the project but not change it or run commands.]\n")
+		strings.write_string(&sb, AI_EDIT_RULES)
+		fmt.sbprintf(&sb, "[The project root is %s]\n", project_root)
 		if ai.kind == .Agy { // it runs outside the project and can only read files, not list them
-			fmt.sbprintf(&sb, "[The project is in %s. Read its files by absolute path. Listing and searching are not possible; these are its files:]\n", project_root)
+			fmt.sbprintf(&sb, "[Read its files by absolute path. Listing and searching are not possible; these are its files:]\n")
 			collect_files()
 			end := len(sb.buf) + AI_MAX_FILES
 			for f in app.files {
@@ -139,7 +144,7 @@ ai_question :: proc(q: string) -> string {
 		}
 	}
 	if b := cur_buf(); b != nil {
-		fmt.sbprintf(&sb, "[Editor: %s, line %d%s]\n", rel_path(b.path), b.cur.line + 1, ", has unsaved edits" if b.dirty else "")
+		fmt.sbprintf(&sb, "[Editor: %s, line %d]\n", rel_path(b.path), b.cur.line + 1)
 		if has_sel(b) {
 			a, z := order(b.anchor, b.cur)
 			sel := text_range(b, a, z)
@@ -148,6 +153,15 @@ ai_question :: proc(q: string) -> string {
 			fmt.sbprintf(&sb, "[Selected lines %d-%d%s]\n%s\n[End of selection]\n", a.line + 1, z.line + 1, ", truncated" if cut else "", sel)
 		}
 	}
+	// the files on disk are older than what the editor shows (its own last changes, too)
+	left := AI_MAX_UNSAVED
+	for b in all_bufs() do if b.dirty && is_under(b.path, project_root) {
+		if t := buffer_text(b); len(t) <= left {
+			left -= len(t)
+			fmt.sbprintf(&sb, "[%s is not saved; use this text, not the file on disk]\n%s\n[End of %s]\n", rel_path(b.path), t, rel_path(b.path))
+		} else do fmt.sbprintf(&sb, "[%s has unsaved changes that are not on disk]\n", rel_path(b.path))
+	}
+	if ai.report != "" do fmt.sbprintf(&sb, "[Result of your last changes: %s]\n", ai.report)
 	fmt.sbprintf(&sb, "\n%s", q)
 	return strings.to_string(sb)
 }
@@ -229,7 +243,7 @@ ai_submit :: proc(q: string) {
 		ai_say(fmt.tprintf("%s を起動できませんでした。", AI_INFO[ai.kind].exe))
 		return
 	}
-	ai.pid, ai.fd, ai.busy, ai.step = pid, out_fd, true, 0
+	ai.pid, ai.fd, ai.busy, ai.done, ai.step = pid, out_fd, true, false, 0
 	clear(&ai.rbuf)
 	clear(&ai.noise)
 	data := transmute([]u8)c.stdin
@@ -242,7 +256,6 @@ ai_submit :: proc(q: string) {
 }
 
 // Adds to the answer being written.
-@(private = "file")
 ai_say :: proc(s: string) {
 	if len(ai.items) == 0 do return
 	m := &ai.items[len(ai.items) - 1]
@@ -296,6 +309,10 @@ ai_poll :: proc() -> bool {
 		if ai.items[len(ai.items) - 1].text == "" {
 			ai_say(fmt.tprintf("%s が返答せずに終了しました。\n", AI_INFO[ai.kind].exe))
 			ai_say(string(ai.noise[:min(len(ai.noise), 1000)]))
+		} else if ai.done { // never the changes of an answer that broke off
+			delete(ai.report)
+			ai.report = strings.clone(ai_apply(ai.items[len(ai.items) - 1].text))
+			if ai.report != "" do ai_say(fmt.tprintf("\n\n%s", ai.report))
 		}
 		changed = true
 	}
@@ -324,6 +341,7 @@ ai_set_session :: proc(id: string) {
 // A conversation that can't be continued must not break the next question: it starts a new one.
 @(private = "file")
 ai_fail :: proc(msg: string) {
+	ai.done = false
 	ai_set_session("")
 	if ai.items[len(ai.items) - 1].text != msg do ai_say(fmt.tprintf("\nエラー: %s", msg))
 }
@@ -354,6 +372,7 @@ ai_line :: proc(line: string) {
 		case "result":
 			if !truthy(obj(v, "is_error")) && str(obj(v, "subtype")) == "success" {
 				ai_set_session(str(obj(v, "session_id")))
+				ai.done = true
 				return
 			}
 			msg := str(obj(v, "result"))
@@ -368,6 +387,7 @@ ai_line :: proc(line: string) {
 			ai_set_tool("")
 			ai_paragraph()
 			ai_say(str(obj(part, "text")))
+		case "step_finish": ai.done = str(obj(part, "reason")) == "stop"
 		case "error":
 			e := obj(v, "error")
 			msg := str(obj(obj(e, "data"), "message"))
@@ -396,6 +416,7 @@ ai_line :: proc(line: string) {
 				return
 			}
 			ai_set_session(str(obj(r, "conversation_id")))
+			ai.done = true
 			if ai.items[len(ai.items) - 1].text == "" do ai_say(str(obj(r, "response")))
 		}
 	}
@@ -406,6 +427,7 @@ ai_menu :: proc(x, y: f32) {
 		{label = "最後の返答をコピー", run = proc() {
 			if n := len(ai.items); n > 0 do plat_set_clipboard_text(ai.items[n - 1].text)
 		}},
+		cmd_item("AI: 直前の変更を元に戻す"),
 		cmd_item("AI: 質問する", sep = true),
 		cmd_item("AI: 停止"),
 		cmd_item("AI: 新しい会話"),
@@ -458,20 +480,38 @@ ai_rows :: proc(w, lh: f32) -> (rows: [dynamic]AI_Row, height: f32) {
 		append(rows, AI_Row{y^, s, size, c, code})
 	}
 	if len(ai.items) == 0 {
-		hint := fmt.tprintf("手元の %s に質問できます (Ctrl+Alt+I)。プロジェクトのファイルは読むだけで、変更もコマンドの実行もしません。", name)
+		hint := fmt.tprintf("手元の %s に質問できます (Ctrl+Alt+I)。コードの変更も頼めます (未保存のまま開くので、確かめてから保存できます)。コマンドは実行しません。", name)
 		for l in ai_wrap(hint, w, small, true) do add(&rows, &y, lh, l, small, muted)
 	}
 	for m, i in ai.items {
 		add(&rows, &y, lh, "あなた" if m.role == .User else name, small, col("text.accent") if m.role == .User else muted)
 		code := false
+		ink := col("text") // inside a change: the old lines, then the new ones
+		change := 0
 		for l in strings.split_lines(strings.trim_space(m.text), context.temp_allocator) {
-			if strings.has_prefix(strings.trim_left_space(l), "```") {
+			if m.role == .Assistant {
+				if strings.has_prefix(l, "<<<<<<< ") {
+					for piece in ai_wrap(l[len("<<<<<<< "):], w, small, true) do add(&rows, &y, lh, piece, small, col("text.accent"))
+					ink, change = col("deleted"), 1
+					continue
+				}
+				if change == 1 && l == "=======" {
+					ink, change = col("created"), 2
+					continue
+				}
+				if change > 0 && strings.has_prefix(l, ">>>>>>>") {
+					ink, change = col("text"), 0
+					continue
+				}
+			}
+			if change == 0 && strings.has_prefix(strings.trim_left_space(l), "```") {
 				code = !code
 				continue
 			}
+			code := code || change > 0
 			size := small if code else app.ui
 			s, _ := strings.replace_all(l, "\t", "    ", context.temp_allocator)
-			for piece in ai_wrap(s, w, size, !code) do add(&rows, &y, lh, piece, size, col("text"), code)
+			for piece in ai_wrap(s, w, size, !code) do add(&rows, &y, lh, piece, size, ink, code)
 		}
 		if ai.busy && i == len(ai.items) - 1 do add(&rows, &y, lh, fmt.tprintf("%s…", ai.tool) if ai.tool != "" else "考え中…", small, muted)
 		y += 10 * app.S

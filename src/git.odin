@@ -1,7 +1,6 @@
 package main
 
-// Git panel (left panel tab): staged / unstaged files, stage with a click, commit what is
-// staged. Plus next / previous change, a popup with the old text, and blame for one line.
+// Staged / unstaged files of the git panel (git_panel.odin draws it). Plus next / previous change, a popup with the old text, and blame for one line.
 
 import "core:fmt"
 import "core:os"
@@ -16,7 +15,7 @@ Git_Change :: struct {
 }
 git_changes: [dynamic]Git_Change // filled by git_status_refresh
 
-Git_Row_Kind :: enum {Commit, Staged_Header, Changes_Header, File}
+Git_Row_Kind :: enum {Staged_Header, Changes_Header, File}
 Git_Row :: struct {
 	kind:   Git_Row_Kind,
 	change: int, // index in git_changes
@@ -27,12 +26,11 @@ Git_Row :: struct {
 // A file with both staged and newer edits is listed twice, like in `git status`.
 git_rows :: proc() -> []Git_Row {
 	rows := make([dynamic]Git_Row, context.temp_allocator)
-	append(&rows, Git_Row{kind = .Commit})
 	for staged in ([2]bool{true, false}) {
 		h := len(rows)
 		append(&rows, Git_Row{kind = .Staged_Header if staged else .Changes_Header, staged = staged})
 		for c, i in git_changes {
-			conflict := c.x == 'U' || c.y == 'U' || (c.x == c.y && (c.x == 'A' || c.x == 'D'))
+			conflict := git_conflicted(c)
 			in_index := !conflict && c.x != ' ' && c.x != '?'
 			in_tree := conflict || c.y != ' '
 			if in_index if staged else in_tree do append(&rows, Git_Row{.File, i, staged, 0})
@@ -49,11 +47,12 @@ git_panel_toggle :: proc() {
 	}
 	app.panel_on, app.panel_mode, app.panel_scroll, app.panel_sel = true, .Git, 0, 0
 	git_status_refresh()
+	gh_refresh()
 }
 
 // Stages / unstages one file, or everything in the section for a header row.
 git_toggle_stage :: proc(row: Git_Row) {
-	if row.kind == .Commit || (row.kind != .File && row.n == 0) do return
+	if git_busy || (row.kind != .File && row.n == 0) do return
 	path := git_changes[row.change].path if row.kind == .File else ""
 	ok: bool
 	msg: string
@@ -67,23 +66,8 @@ git_toggle_stage :: proc(row: Git_Row) {
 	git_status_refresh()
 }
 
-git_commit_staged_prompt :: proc() {
-	git_status_refresh()
-	if git_rows()[1].n == 0 {
-		toast("ステージ済みの変更がありません")
-		return
-	}
-	prompt_open("コミットメッセージ (ステージ済みの変更だけをコミット)", 0xe729, "", proc(q: string) {
-		if strings.trim_space(q) == "" do return
-		ok, msg := git_run("commit", "-m", q)
-		toast("コミットしました" if ok else msg)
-		after_git()
-	})
-}
-
 git_row_open :: proc(row: Git_Row) {
 	switch row.kind {
-	case .Commit: git_commit_staged_prompt()
 	case .Staged_Header, .Changes_Header:
 	case .File:
 		p := git_changes[row.change].path
@@ -98,77 +82,6 @@ git_row_open :: proc(row: Git_Row) {
 			scroll_center(b, b.cur)
 		}
 	}
-}
-
-git_panel_click :: proc(i: int, x: f32) {
-	rows := git_rows()
-	if i < 0 || i >= len(rows) do return
-	app.panel_sel = i
-	if rows[i].kind != .Commit && x > app.panel.x + app.panel.w - 34 * app.S do git_toggle_stage(rows[i])
-	else do git_row_open(rows[i])
-}
-
-// ↑↓ move, Space stages / unstages, Enter opens, c commits.
-git_panel_key :: proc(ev: Ev) {
-	rows := git_rows()
-	app.panel_sel = clamp(app.panel_sel, 0, len(rows) - 1)
-	switch ev.key {
-	case K_ESCAPE: app.panel_focus = false
-	case K_UP: app.panel_sel = max(app.panel_sel - 1, 0)
-	case K_DOWN: app.panel_sel = min(app.panel_sel + 1, len(rows) - 1)
-	case ' ': git_toggle_stage(rows[app.panel_sel])
-	case 'c': git_commit_staged_prompt()
-	case K_RETURN, K_KP_ENTER: git_row_open(rows[app.panel_sel])
-	}
-	panel_scroll_to_sel()
-}
-
-draw_git_panel :: proc() {
-	S := app.S
-	r := app.panel
-	top := r.y + PANEL_TOP * S
-	small := app.ui - i32(S)
-	if git_branch == "" {
-		text(r.x + 14 * S, top + 20 * S, "git リポジトリではありません", small, col("text.muted"))
-		return
-	}
-	area := Rect{r.x, top, r.w, r.h - PANEL_TOP * S}
-	rh := PANEL_ROW * S
-	for g, i in git_rows() {
-		y := top + f32(i) * rh - app.panel_scroll
-		if y + rh < top do continue
-		if y > r.y + r.h do break
-		set_clip(area)
-		row := Rect{r.x + 4 * S, y, r.w - 8 * S, rh}
-		hot := contains(row, app.mx, app.my)
-		if app.panel_focus && i == app.panel_sel do rrect(row, 5 * S, col("element.selected"))
-		else if hot do rrect(row, 5 * S, col("element.hover"))
-		bl := baseline(row, app.ui)
-		if g.kind == .Commit {
-			draw_glyph_c(row.x + 10 * S, bl, 0xe729, app.ui, col("text.accent"))
-			text(row.x + 32 * S, bl, "ステージ済みをコミット…", app.ui, col("text"))
-			continue
-		}
-		if g.kind == .File || g.n > 0 {
-			mark := "−" if g.staged else "+"
-			text(row.x + row.w - 20 * S, bl, mark, app.ui, col("text") if hot else col("text.muted"))
-		}
-		set_clip({area.x, area.y, area.w - 30 * S, area.h}) // long names stop before the +/− column
-		if g.kind != .File {
-			text(row.x + 8 * S, bl, fmt.tprintf("%s (%d)", "ステージ済み" if g.staged else "変更", g.n), small, col("text.muted"))
-			continue
-		}
-		c := git_changes[g.change]
-		code := c.x if g.staged else c.y
-		kc := col("modified")
-		if code == 'A' || code == '?' do kc = col("created")
-		else if code == 'D' || code == 'U' do kc = col("deleted")
-		text(row.x + 10 * S, bl, fmt.tprintf("%c", rune(code)), app.ui, kc)
-		x := row.x + 28 * S
-		x += text(x, bl, filepath.base(c.path), app.ui, col("text")) + 8 * S
-		if d := rel_path(filepath.dir(c.path)); d != "" do text(x, bl, d, small, col("text.muted"))
-	}
-	reset_clip()
 }
 
 // ---------------------------------------------------------------------------

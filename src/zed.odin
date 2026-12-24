@@ -5,6 +5,7 @@ package main
 // keywords from highlights.scm) and the servers Zed already downloaded.
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
@@ -175,8 +176,6 @@ zed_load :: proc() {
 		zed.config = pj(flat, "config/zed", allocator = context.allocator)
 	}
 
-	for kv in DEFAULT_THEME do theme[kv[0]], _ = parse_color(kv[1])
-	for s, st in DEFAULT_SYNTAX do syntax[st], _ = parse_color(s)
 	zed.font_family, zed.font_size, zed.ui_font_size = "monospace", 15, 14
 	zed.autosave, zed.format_save, zed.inline_diag = false, true, true
 
@@ -197,30 +196,79 @@ zed_load :: proc() {
 	case "editor_width", "bounded", "preferred_line_length": zed.soft_wrap = true
 	}
 
-	if ov, ok := obj(s, "experimental.theme_overrides").(json.Object); ok {
-		for k, v in ov {
-			if c, ok := parse_color(str(v)); ok do theme[k] = c
+	theme_load()
+	load_languages()
+}
+
+theme_defaults :: proc() {
+	for kv in DEFAULT_THEME do theme[kv[0]], _ = parse_color(kv[1])
+	for s, st in DEFAULT_SYNTAX do syntax[st], _ = parse_color(s)
+}
+
+// `style` of a Zed theme, or the overrides in settings.json: the same keys.
+apply_style :: proc(ov: json.Object) {
+	for k, v in ov {
+		c, ok := parse_color(str(v))
+		if !ok do continue
+		if k in theme do theme[k] = c
+		else do theme[strings.clone(k)] = c
+	}
+	if ps, ok := ov["players"].(json.Array); ok && len(ps) > 0 {
+		if c, ok := parse_color(str(obj(ps[0], "cursor"))); ok do theme["cursor"] = c
+		if c, ok := parse_color(str(obj(ps[0], "selection"))); ok do theme["selection"] = c
+	}
+	if sy, ok := ov["syntax"].(json.Object); ok {
+		for k, v in sy {
+			st, known := capture_style(k)
+			if !known || strings.contains(k, ".") do continue // "comment.doc" must not repaint all comments
+			if c, ok := parse_color(str(obj(v, "color"))); ok do syntax[st] = c
 		}
-		if ps, ok := ov["players"].(json.Array); ok && len(ps) > 0 {
-			if c, ok := parse_color(str(obj(ps[0], "cursor"))); ok do theme["cursor"] = c
-			if c, ok := parse_color(str(obj(ps[0], "selection"))); ok do theme["selection"] = c
-		}
-		if sy, ok := ov["syntax"].(json.Object); ok {
-			for k, v in sy {
-				st, known := capture_style(k)
-				if !known || strings.contains(k, ".") do continue // "comment.doc" must not repaint all comments
-				if c, ok := parse_color(str(obj(v, "color"))); ok do syntax[st] = c
+	}
+}
+
+@(private = "file") foreign_servers: map[string][dynamic]string // language -> servers of extensions that don't bring the language
+
+load_languages :: proc() {
+	clear(&zed.langs) // shortcut: the old strings are not freed, only a (un)install gets here again
+	clear(&zed.server_ext)
+	clear(&foreign_servers)
+	load_extensions(pj(zed.data, "extensions/installed"))
+	load_extensions(ext_root())
+	add_builtin_languages()
+	for &l in zed.langs {
+		for s in foreign_servers[l.name] do if !slice.contains(l.servers[:], s) do append(&l.servers, s)
+		// Zed's `language_servers`: ["first choice", "!never", "..."]
+		order, _ := obj(obj(obj(zed.settings, "languages"), l.name), "language_servers").(json.Array)
+		first := 0
+		for v in order {
+			s := str(v)
+			if i, found := slice.linear_search(l.servers[:], strings.trim_prefix(s, "!")); found {
+				ordered_remove(&l.servers, i)
+				if s[0] != '!' {
+					inject_at(&l.servers, min(first, len(l.servers)), s)
+					first += 1
+				}
 			}
 		}
 	}
+}
 
-	load_extensions()
-	add_builtin_languages()
+// After an extension came or went: open files get their language again.
+langs_reload :: proc() {
+	for b in all_bufs() do lsp_close(b) // while its language is still known
+	load_languages()
+	ts_forget_missing()
+	for b in all_bufs() {
+		b.lang = language_for(b.path)
+		if b.ts_tree != nil do ts_tree_delete(b.ts_tree)
+		b.ts_tree, b.ts_parser, b.ts_dirty = nil, nil, true // shortcut: the parser is not freed, see load_languages
+		clear(&b.bstate)
+		lsp_open(b)
+	}
 }
 
 @(private = "file")
-load_extensions :: proc() {
-	root := pj(zed.data, "extensions/installed")
+load_extensions :: proc(root: string) {
 	exts, err := os.read_all_directory_by_path(root, context.temp_allocator)
 	if err != nil do return
 	for e in exts {
@@ -249,6 +297,11 @@ load_extensions :: proc() {
 		}
 		for name, list in server_langs {
 			zed.server_ext[strings.clone(name)] = ext_id
+			for l in list {
+				have := foreign_servers[l]
+				append(&have, strings.clone(name))
+				foreign_servers[strings.clone(l)] = have
+			}
 		}
 
 		lang_dirs, _ := os.read_all_directory_by_path(pj(e.fullpath, "languages"), context.temp_allocator)
@@ -300,15 +353,20 @@ add_builtin_languages :: proc() {
 		words:                 string,
 	}
 	C_WORDS :: "if else for while do switch case default break continue return goto struct union enum typedef static const extern inline sizeof void int char long short unsigned signed float double bool true false NULL nullptr auto class public private protected virtual template typename namespace using new delete this #include #define #ifdef #ifndef #endif #if #else #pragma"
+	JS_WORDS :: "async await break case catch class const continue default delete do else export extends false finally for from function if import in instanceof let new null of return super switch this throw true try typeof undefined var void while yield interface type"
 	list := []Builtin {
 		{"Rust", "rust-analyzer", "//", {"rs"}, "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while"},
 		{"C", "clangd", "//", {"c", "h"}, C_WORDS},
 		{"C++", "clangd", "//", {"cpp", "cc", "cxx", "hpp", "hh", "hxx"}, C_WORDS},
 		{"Go", "gopls", "//", {"go"}, "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var true false nil"},
-		{"Python", "", "#", {"py"}, "and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield"},
-		{"JavaScript", "", "//", {"js", "mjs", "cjs", "jsx", "ts", "tsx"}, "async await break case catch class const continue default delete do else export extends false finally for from function if import in instanceof let new null of return super switch this throw true try typeof undefined var void while yield interface type"},
-		{"JSON", "", "", {"json", "jsonc"}, "true false null"},
-		{"Shell", "", "#", {"sh", "bash", "zsh"}, "if then else elif fi for while do done case esac in function return local export"},
+		{"Python", "basedpyright", "#", {"py", "pyi"}, "and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield"},
+		{"JavaScript", "vtsls", "//", {"js", "mjs", "cjs", "jsx"}, JS_WORDS},
+		{"TypeScript", "vtsls", "//", {"ts", "mts", "cts"}, JS_WORDS},
+		{"TSX", "vtsls", "//", {"tsx"}, JS_WORDS},
+		{"JSON", "json-language-server", "", {"json", "jsonc"}, "true false null"},
+		{"CSS", "vscode-css-language-server", "", {"css"}, ""},
+		{"YAML", "yaml-language-server", "#", {"yaml", "yml"}, "true false null"},
+		{"Shell", "bash-language-server", "#", {"sh", "bash", "zsh"}, "if then else elif fi for while do done case esac in function return local export"},
 		{"Markdown", "", "", {"md"}, ""},
 	}
 	outer: for b in list {
@@ -339,7 +397,6 @@ language_for :: proc(path: string) -> ^Language {
 // ---------------------------------------------------------------------------
 // Tiny TOML / tree-sitter-query readers (only what config files above need)
 
-@(private = "file")
 toml_kv :: proc(l: string) -> (key, val: string) {
 	i := strings.index_byte(l, '=')
 	if i < 0 || strings.has_prefix(l, "#") do return
@@ -446,13 +503,36 @@ resolve_server :: proc(name: string) -> (cmd: Server_Cmd, ok: bool) {
 	cfg := obj(obj(zed.settings, "lsp"), name)
 	cmd.init_opts = obj(cfg, "initialization_options")
 	cmd.settings = obj(cfg, "settings")
+	if name == "basedpyright" && cmd.settings == nil { // its own default reports nearly every untyped line
+		@(static) quiet: json.Value
+		if quiet == nil do quiet, _ = json.parse_string(`{"basedpyright.analysis":{"typeCheckingMode":"standard"},"basedpyright":{"analysis":{"typeCheckingMode":"standard"}}}`)
+		cmd.settings = quiet
+	}
 	bin := obj(cfg, "binary")
 	args: [dynamic]string
 	if a, aok := obj(bin, "arguments").(json.Array); aok {
 		for v in a do append(&args, str(v))
 	}
 	path := str(obj(bin, "path"))
-	if path == "" do path = find_in_path(name)
+	ns, is_node := node_server(name)
+	bin_name := ns.bin if is_node else name
+	if path == "" do path = find_app(bin_name)
+	if path == "" {
+		if js := node_bin(name, bin_name); js != "" {
+			argv := make([dynamic]string)
+			if head, _ := os.read_entire_file(js, context.temp_allocator); strings.has_prefix(string(head), "#!") {
+				node := node_exe()
+				if node == "" do return
+				append(&argv, node)
+			}
+			append(&argv, js)
+			append(&argv, ..args[:])
+			if len(args) == 0 do append(&argv, ns.arg if is_node else "--stdio")
+			cmd.argv = argv[:]
+			return cmd, true
+		}
+	}
+	if is_node && len(args) == 0 do append(&args, ns.arg)
 	if path == "" {
 		dirs := []string {
 			pj(zed.data, "extensions/work", zed.server_ext[name]) if name in zed.server_ext else "",
@@ -468,10 +548,77 @@ resolve_server :: proc(name: string) -> (cmd: Server_Cmd, ok: bool) {
 	return cmd, true
 }
 
+// Language servers written in JavaScript: the command inside the npm package, how to start it, and
+// the package to install when nobody has it yet.
+Node_Server :: struct {
+	name, bin, arg, pkg: string,
+}
+NODE_SERVERS := []Node_Server {
+	{"basedpyright", "basedpyright-langserver", "--stdio", "basedpyright"},
+	{"vtsls", "vtsls", "--stdio", "@vtsls/language-server"},
+	{"json-language-server", "vscode-json-language-server", "--stdio", "vscode-langservers-extracted"},
+	{"vscode-css-language-server", "vscode-css-language-server", "--stdio", "vscode-langservers-extracted"},
+	{"vscode-html-language-server", "vscode-html-language-server", "--stdio", "vscode-langservers-extracted"},
+	{"bash-language-server", "bash-language-server", "start", "bash-language-server"},
+	{"yaml-language-server", "yaml-language-server", "--stdio", "yaml-language-server"},
+	{"svelte-language-server", "svelteserver", "--stdio", "svelte-language-server"},
+	{"vue-language-server", "vue-language-server", "--stdio", "@vue/language-server"},
+	{"astro-language-server", "astro-ls", "--stdio", "@astrojs/language-server"},
+	{"dockerfile-language-server", "docker-langserver", "--stdio", "dockerfile-language-server-nodejs"},
+	{"emmet-language-server", "emmet-language-server", "--stdio", "@olrtg/emmet-language-server"},
+	{"intelephense", "intelephense", "--stdio", "intelephense"},
+	{"some-sass-lsp", "some-sass-language-server", "--stdio", "some-sass-language-server"},
+}
+
+node_server :: proc(name: string) -> (Node_Server, bool) {
+	for s in NODE_SERVERS do if s.name == name do return s, true
+	return {}, false
+}
+server_package :: proc(name: string) -> string {
+	s, _ := node_server(name)
+	return s.pkg
+}
+
+// A command from an npm package that we, the extension or Zed installed (the file its link points to).
+node_bin :: proc(name, bin: string) -> string {
+	for d in ([?]string{npm_dir(), pj(zed.data, "extensions/work", zed.server_ext[name]) if name in zed.server_ext else "", pj(zed.data, "languages", name)}) {
+		if d == "" do continue
+		if p := pj(d, "node_modules/.bin", bin); os.exists(p) do return strings.clone(real_path(p))
+	}
+	return ""
+}
+
+server_found :: proc(name: string) -> bool {
+	cmd, ok := resolve_server(name)
+	return ok
+}
+
+server_install :: proc(name: string) {
+	pkg := server_package(name)
+	if pkg == "" do return
+	npm_install(fmt.tprintf("%s をインストール中…", name), {pkg}, proc(ok: bool, out: string) {
+		if !ok {
+			toast(job_error(out))
+			return
+		}
+		missing := make([dynamic]string, context.temp_allocator)
+		for k, s in servers do if s == nil do append(&missing, k)
+		for k in missing do delete_key(&servers, k) // look again
+		for b in all_bufs() do lsp_open(b)
+		toast("言語サーバーを入れました")
+	})
+}
+
+// A formatter: on PATH, or downloaded by Zed.
+tool_exe :: proc(name: string) -> string {
+	if p := find_app(name); p != "" do return p
+	return find_exe(pj(zed.data, "languages", name), name, 0)
+}
+
 // ~/.local/state/seoritsu (or $XDG_STATE_HOME/seoritsu), created on demand.
 state_dir :: proc() -> string {
 	dir := os.get_env("XDG_STATE_HOME", context.temp_allocator)
-	if dir == "" do dir = pj(os.get_env("HOME", context.temp_allocator), ".local/state")
+	if !strings.has_prefix(dir, "/") do dir = pj(os.get_env("HOME", context.temp_allocator), ".local/state")
 	dir = pj(dir, "seoritsu")
 	os.make_directory_all(dir)
 	return dir
@@ -482,10 +629,12 @@ is_under :: proc(p, dir: string) -> bool {
 	return p == dir || strings.has_prefix(p, strings.concatenate({strings.trim_suffix(dir, "/"), "/"}, context.temp_allocator))
 }
 
-// Also ~/.local/bin, which launchers don't always have in PATH.
+// Also ~/.local/bin and our npm packages, which launchers don't always have in PATH.
 find_app :: proc(name: string) -> string {
 	if p := find_in_path(name); p != "" do return p
 	p := pj(os.get_env("HOME", context.temp_allocator), ".local/bin", name)
+	if is_exe(p) do return strings.clone(p)
+	p = pj(npm_dir(), "node_modules/.bin", name) // what we installed ourselves
 	return strings.clone(p) if is_exe(p) else ""
 }
 

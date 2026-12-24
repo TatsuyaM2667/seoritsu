@@ -7,10 +7,10 @@ import "core:testing"
 import "core:time"
 
 @(private = "file")
-ENV_KEYS :: [4]string{"PATH", "HOME", "XDG_STATE_HOME", "SHELL"}
+ENV_KEYS :: [6]string{"PATH", "HOME", "XDG_STATE_HOME", "SHELL", "XDG_DATA_HOME", "GIT_CONFIG_GLOBAL"}
 
 // A folder with bin/ on PATH, and nothing of the real home folder in reach.
-test_env :: proc() -> (dir: string, old: [4]string) {
+test_env :: proc() -> (dir: string, old: [6]string) {
 	for k, i in ENV_KEYS do old[i] = os.get_env(k, context.temp_allocator)
 	dir, _ = os.make_directory_temp("", "seoritsu-ai-*", context.temp_allocator)
 	for d in ([?]string{"bin", "proj", "state"}) do os.make_directory_all(pj(dir, d))
@@ -18,11 +18,14 @@ test_env :: proc() -> (dir: string, old: [4]string) {
 	os.set_env("HOME", dir)
 	os.set_env("XDG_STATE_HOME", pj(dir, "state"))
 	os.set_env("SHELL", "/bin/sh")
+	os.set_env("XDG_DATA_HOME", pj(dir, "data"))
+	os.set_env("GIT_CONFIG_GLOBAL", pj(dir, ".gitconfig")) // makepkg sets it to /dev/null
 	return
 }
 
-test_env_end :: proc(dir: string, old: [4]string) {
-	for k, i in ENV_KEYS do os.set_env(k, old[i])
+test_env_end :: proc(dir: string, old: [6]string) {
+	for k, i in ENV_KEYS do if old[i] != "" do os.set_env(k, old[i])
+	else do os.unset_env(k)
 	os.remove_all(dir)
 }
 
@@ -308,4 +311,31 @@ ai_edits :: proc(t: ^testing.T) {
 	ai_edit_reset()
 	app.bufs, app.files, app.tree = nil, nil, nil
 	app.panel_on, app.panel_mode = false, .Files
+}
+
+@(test)
+ai_copilot :: proc(t: ^testing.T) {
+	dir, old := test_env()
+	defer test_env_end(dir, old)
+	ai_reset(.Copilot, dir)
+	test_exe(dir, "copilot", `cat > "$HOME/q"; printf '%s ' "$@" > "$HOME/args"
+echo "warning: something" >&2
+echo '{"type":"assistant.message_start","data":{}}'
+echo '{"type":"assistant.message_delta","data":{"deltaContent":"on"}}'
+echo '{"type":"assistant.message_delta","data":{"deltaContent":"e"}}'
+echo '{"type":"tool.execution_start","data":{"toolName":"view"}}'
+echo '{"type":"assistant.message","data":{"content":"one"}}'
+echo '{"type":"assistant.message_start","data":{}}'
+echo '{"type":"assistant.message_delta","data":{"deltaContent":"two"}}'
+echo '{"type":"result","sessionId":"c1","exitCode":0}'`)
+	ai_submit("q")
+	testing.expect_value(t, answer(), "one\n\ntwo")
+	testing.expect_value(t, ai.session, "c1")
+	args := file(dir, "args")
+	testing.expect(t, strings.contains(args, "--available-tools view grep glob --deny-tool shell write"), args)
+	testing.expect(t, strings.contains(args, "--no-custom-instructions --disable-builtin-mcps"), args)
+	ai_submit("again")
+	answer()
+	testing.expect(t, strings.contains(file(dir, "args"), "--session-id c1"), "the conversation continued")
+	ai_clear()
 }

@@ -15,12 +15,13 @@ import "core:os"
 SPLASH_LEN :: 8.4
 SPLASH_WIPE :: 0.6 // the backdrop is there
 SPLASH_SLIDE :: 1.7 // the logo makes room for the name
-SPLASH_NAME := [AI_Kind]f32{.Claude = 2.1, .Opencode = 2.5, .Agy = 2.4}
+SPLASH_NAME := [AI_Kind]f32{.Claude = 2.1, .Copilot = 2.1, .Opencode = 2.5, .Agy = 2.4}
 SPLASH_NAME_IN :: 1.1
 SPLASH_HELLO :: 6.1 // name out, greeting in
 
 LOGO_PNG := [AI_Kind][]u8 {
 	.Claude   = #load("../assets/logos/claude.png"),
+	.Copilot  = #load("../assets/logos/copilot.png"),
 	.Opencode = #load("../assets/logos/opencode.png"),
 	.Agy      = #load("../assets/logos/antigravity.png"),
 }
@@ -139,7 +140,7 @@ logo_px :: proc(kind: AI_Kind, n: int) -> []Color {
 }
 
 // The logo in a box of half-size r around c. scale stretches the bitmap, cut {x0, y0, x1, y1} (0..1)
-// shows only that part of it. opencode's logo has one color: it is drawn in the text color.
+// shows only that part of it. opencode's and Copilot's have one color: they are drawn in the text color.
 draw_logo :: proc(kind: AI_Kind, c: [2]f32, r, a: f32, scale := [2]f32{1, 1}, cut := [4]f32{0, 0, 1, 1}) {
 	n := int(2 * r + 0.5)
 	if n < 1 || a <= 0 do return
@@ -164,7 +165,7 @@ draw_logo :: proc(kind: AI_Kind, c: [2]f32, r, a: f32, scale := [2]f32{1, 1}, cu
 				sum += {f32(t.r) * f, f32(t.g) * f, f32(t.b) * f, f}
 			}
 			if sum[3] < 0.5 do continue
-			p := ink if kind == .Opencode else Color{u8(sum[0] / sum[3]), u8(sum[1] / sum[3]), u8(sum[2] / sum[3]), 255}
+			p := ink if kind == .Opencode || kind == .Copilot else Color{u8(sum[0] / sum[3]), u8(sum[1] / sum[3]), u8(sum[2] / sum[3]), 255}
 			p.a = 255
 			blend(&cv.px[y * cv.stride + x], p, u32(min(sum[3], 255) * clamp(a, 0, 1)))
 		}
@@ -176,7 +177,7 @@ draw_logo :: proc(kind: AI_Kind, c: [2]f32, r, a: f32, scale := [2]f32{1, 1}, cu
 splash_logo :: proc(kind: AI_Kind, c: [2]f32, r, a, s: f32, box: Rect, light: bool) {
 	S := app.S
 	switch kind {
-	case .Claude: // rays from outside turn into the center and focus into the mark
+	case .Claude, .Copilot: // rays from outside turn into the center and focus into the mark
 		orange := hex(AI_INFO[kind].accent)
 		far := math.sqrt(box.w * box.w + box.h * box.h) / 2
 		for k in 0 ..< 12 {
@@ -349,7 +350,7 @@ splash_draw :: proc(kind: AI_Kind, r: Rect, s: f32) {
 			q := clamp((s - named - (SPLASH_NAME_IN - LETTER) * f32(i) / f32(max(len(title) - 1, 1))) / LETTER, 0, 1)
 			g := serif_glyph(ch, size)
 			at, a := [2]f32{x, c.y + f32(size) * 0.34}, min(q * 2.5, 1)
-			if kind == .Claude { // the whole name slides out from behind the logo
+			if kind == .Claude || kind == .Copilot { // the whole name slides out from behind the logo
 				q = ph(s, named, 1.0)
 				at.x -= (tw + gap) * (1 - q)
 				a = clamp((at.x - lx - R) / (R * 0.5), 0, 1)
@@ -378,7 +379,7 @@ splash_draw :: proc(kind: AI_Kind, r: Rect, s: f32) {
 				t := f32(k) / 13
 				p := [2]f32{c.x + (t - 0.5) * total * 1.2, c.y + R - q * far * (0.5 + 0.1 * f32(k * 5 % 7))}
 				seg(p, p + {0, far * 0.06}, 2.5 * S, fade(google_color(t), (1 - q) * 0.9))
-			case .Claude:
+			case .Claude, .Copilot:
 				seg(polar(c, d, deg), polar(c, d + far * 0.12, deg), 1.5 * S, fade(mix(accent, ink_end, 0.4), (1 - q) * 0.8))
 			}
 		}

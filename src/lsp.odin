@@ -12,7 +12,7 @@ import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 
-Req_Kind :: enum {Initialize, Tokens, Completion, Hover, Definition, Format, Rename, References, Code_Action, Execute, Signature, Inlay, Symbols, Outline}
+Req_Kind :: enum {Initialize, Tokens, Completion, Hover, Definition, Format, Rename, References, Code_Action, Execute, Signature, Inlay, Symbols, Outline, Copilot_Status, Copilot_Sign_In, Copilot_Suggest}
 Req :: struct {
 	kind:    Req_Kind,
 	buf:     ^Buffer,
@@ -55,19 +55,31 @@ Completion_Item :: struct {
 lsp_for :: proc(b: ^Buffer) -> ^Server {
 	if project_root == "" do return nil
 	if b.lang == nil || len(b.lang.servers) == 0 do return nil
-	// shortcut: only the language's first server is used (Zed can run several per language)
-	name := b.lang.servers[0]
-	if s, ok := servers[name]; ok do return nil if s == nil || s.dead else s
-	servers[name] = nil // don't retry a server that can't be found
-	cmd, ok := resolve_server(name)
-	if !ok do return nil
-	s := spawn_server(name, cmd)
-	servers[name] = s
-	return s
+	// shortcut: one server per language, the first that is installed (Zed can run several at once)
+	for name in b.lang.servers {
+		if s, ok := servers[name]; ok {
+			if s == nil do continue
+			return nil if s.dead else s
+		}
+		servers[name] = nil // don't retry a server that can't be found
+		cmd, ok := resolve_server(name)
+		if !ok do continue
+		s := spawn_server(name, cmd)
+		servers[name] = s
+		return s
+	}
+	return nil
+}
+
+// Name and state for the status bar: the server in use, else the first one that is missing.
+lang_server :: proc(b: ^Buffer) -> (name: string, s: ^Server, known: bool) {
+	if b.lang == nil || len(b.lang.servers) == 0 do return
+	for n in b.lang.servers do if v := servers[n]; v != nil do return n, v, true
+	return b.lang.servers[0], nil, b.lang.servers[0] in servers
 }
 
 // Starts a program with pipes on its stdin and stdout (non-blocking to read).
-// cli: stderr goes to the same pipe, and it gets a process group of its own to stop it with its children.
+// cli: stderr goes to the same pipe, and it gets a session of its own: no terminal to ask on, and it stops with its children.
 spawn_piped :: proc(args: []string, dir: string, env: [][2]string = nil, cli := false) -> (pid: posix.pid_t, in_fd, out_fd: posix.FD, ok: bool) {
 	to_child, from_child: [2]posix.FD
 	if posix.pipe(&to_child) != .OK do return
@@ -83,7 +95,7 @@ spawn_piped :: proc(args: []string, dir: string, env: [][2]string = nil, cli := 
 	cwd := strings.clone_to_cstring(dir, context.temp_allocator)
 	pid = posix.fork()
 	if pid == 0 {
-		if cli do posix.setpgid(0, 0)
+		if cli do posix.setsid()
 		posix.dup2(to_child[0], 0)
 		posix.dup2(from_child[1], 1)
 		posix.dup2(from_child[1] if cli else posix.open("/dev/null", {.WRONLY}), 2)
@@ -100,7 +112,6 @@ spawn_piped :: proc(args: []string, dir: string, env: [][2]string = nil, cli := 
 		posix.close(from_child[0])
 		return
 	}
-	if cli do posix.setpgid(pid, pid) // whoever runs first
 	posix.fcntl(from_child[0], .SETFL, posix.fcntl(from_child[0], .GETFL) | i32(posix.O_NONBLOCK))
 	posix.fcntl(from_child[0], .SETFD, i32(posix.FD_CLOEXEC))
 	posix.fcntl(to_child[1], .SETFD, i32(posix.FD_CLOEXEC))
@@ -108,7 +119,6 @@ spawn_piped :: proc(args: []string, dir: string, env: [][2]string = nil, cli := 
 	return pid, to_child[1], from_child[0], true
 }
 
-@(private = "file")
 spawn_server :: proc(name: string, cmd: Server_Cmd) -> ^Server {
 	pid, in_fd, out_fd, ok := spawn_piped(cmd.argv, project_root)
 	if !ok do return nil
@@ -145,9 +155,14 @@ lsp_fds :: proc(out: ^[dynamic]posix.FD) {
 }
 
 lsp_shutdown :: proc() {
-	for _, s in servers do if s != nil && !s.dead {
-		posix.kill(s.pid, .SIGTERM)
-	}
+	for _, s in servers do if s != nil && !s.dead do posix.kill(s.pid, .SIGTERM)
+}
+
+lsp_kill :: proc(s: ^Server) {
+	posix.kill(s.pid, .SIGTERM)
+	posix.close(s.in_fd)
+	posix.close(s.out_fd)
+	s.dead = true
 }
 
 // ---------------------------------------------------------------------------
@@ -261,9 +276,14 @@ lsp_open :: proc(b: ^Buffer) {
 
 language_id :: proc(b: ^Buffer) -> string {
 	if b.lang == nil do return "plaintext"
+	switch filepath.ext(b.path) {
+	case ".jsx": return "javascriptreact"
+	case ".jsonc": return "jsonc"
+	}
 	switch b.lang.name {
 	case "C++": return "cpp"
-	case "JavaScript": return "javascript"
+	case "TSX": return "typescriptreact"
+	case "Shell": return "shellscript"
 	}
 	return strings.to_lower(b.lang.name, context.temp_allocator)
 }
@@ -298,6 +318,7 @@ lsp_sync :: proc(b: ^Buffer) {
 }
 
 lsp_close :: proc(b: ^Buffer) {
+	copilot_closed(b)
 	s := lsp_for(b)
 	if s == nil || !s.opened[b] do return
 	delete_key(&s.opened, b)
@@ -587,6 +608,8 @@ handle :: proc(s: ^Server, v: json.Value) {
 			if str(obj(val, "kind")) == "end" do msg = ""
 			delete(s.status)
 			s.status = strings.clone(msg)
+		case "didChangeStatus":
+			if s == copilot.srv do copilot_notice(obj(v, "params"))
 		case "window/showMessage":
 			toast(str(obj(obj(v, "params"), "message")))
 		}
@@ -597,6 +620,8 @@ handle :: proc(s: ^Server, v: json.Value) {
 	delete_key(&s.pending, num(id))
 	result := obj(v, "result")
 	switch req.kind {
+	case .Copilot_Status, .Copilot_Sign_In, .Copilot_Suggest:
+		if s == copilot.srv do copilot_reply(req, v)
 	case .Initialize:
 		caps := obj(result, "capabilities")
 		s.utf16 = str(obj(caps, "positionEncoding")) != "utf-8"
@@ -622,6 +647,7 @@ handle :: proc(s: ^Server, v: json.Value) {
 		}
 		s.ready = true
 		s.status = ""
+		if s == copilot.srv do request(s, .Copilot_Status, nil, "checkStatus", "{}")
 		for b in all_bufs() do if lsp_for(b) == s do lsp_open(b)
 	case .Tokens:
 		b := req.buf

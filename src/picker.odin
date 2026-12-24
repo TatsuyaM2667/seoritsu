@@ -10,7 +10,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 
-Picker_Kind :: enum {Files, Commands, List, Search, Actions, Terminal, Projects, Branches, AI}
+Picker_Kind :: enum {Files, Commands, List, Search, Actions, Terminal, Projects, Branches, AI, Publish, Clone, Theme}
 
 Pick :: struct {
 	label, detail, path: string,
@@ -86,6 +86,12 @@ picker_choose :: proc(row: int) {
 		switch_project(p.path)
 	case .Branches:
 		git_switch(p.path)
+	case .Publish:
+		gh_publish(p.path)
+	case .Clone:
+		git_clone(p.path)
+	case .Theme:
+		theme_set(p.path)
 	}
 }
 

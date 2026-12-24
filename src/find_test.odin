@@ -4,7 +4,6 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 
-@(private = "file")
 fbuf :: proc(text: string) -> ^Buffer {
 	b := new(Buffer)
 	b.tab_size, b.want_x, b.active_caret = 4, -1, -1
@@ -161,20 +160,20 @@ git_panel :: proc(t: ^testing.T) {
 	git_status_refresh()
 	testing.expect_value(t, git_status[pj(dir, "日本 *.txt")], 'A') // raw names, not \346\227…
 	rows := git_rows()
-	testing.expect_value(t, len(rows), 5) // commit, two headers, two files
-	testing.expect_value(t, rows[1].n, 0)
-	testing.expect_value(t, rows[2].n, 2)
+	testing.expect_value(t, len(rows), 4) // two headers, two files
+	testing.expect_value(t, rows[0].n, 0)
+	testing.expect_value(t, rows[1].n, 2)
 	for r in rows do if r.kind == .File && git_changes[r.change].y == '?' {
 		git_toggle_stage(r)
 		break
 	}
 	rows = git_rows()
-	testing.expect_value(t, rows[1].n, 1)
-	testing.expect_value(t, git_changes[rows[2].change].x, 'A')
-	git_toggle_stage(rows[2]) // back out
-	testing.expect_value(t, git_rows()[1].n, 0)
-	git_toggle_stage(git_rows()[2]) // header: everything
-	testing.expect_value(t, git_rows()[1].n, 2)
+	testing.expect_value(t, rows[0].n, 1)
+	testing.expect_value(t, git_changes[rows[1].change].x, 'A')
+	git_toggle_stage(rows[1]) // back out
+	testing.expect_value(t, git_rows()[0].n, 0)
+	git_toggle_stage(git_rows()[1]) // header: everything
+	testing.expect_value(t, git_rows()[0].n, 2)
 
 	b := fbuf("one\nTWO\nthree\n")
 	b.path = pj(dir, "a.txt")

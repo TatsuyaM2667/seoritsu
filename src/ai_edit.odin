@@ -50,7 +50,6 @@ ai_parse_edits :: proc(s: string) -> []AI_Edit {
 	l_path :: proc(l: string) -> string {return l[len("<<<<<<< "):]}
 }
 
-@(private = "file")
 real_path :: proc(p: string) -> string {
 	r := posix.realpath(strings.clone_to_cstring(p, context.temp_allocator))
 	if r == nil do return ""

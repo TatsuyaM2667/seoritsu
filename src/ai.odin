@@ -1,8 +1,8 @@
 package main
 
-// AI panel: questions go to the user's own AI command (claude / opencode / agy, already logged in),
+// AI panel: questions go to the user's own AI command (claude / copilot / opencode / agy, already logged in),
 // one process per question, the answer streams back as JSON lines. Read-only on purpose: it can look
-// at the project's files but not run commands or write; changes are made by the editor (ai_edit.odin). None of the three asks whether the folder is
+// at the project's files but not run commands or write; changes are made by the editor (ai_edit.odin). None of them asks whether the folder is
 // trusted when it runs like this, so the project's own settings, hooks, plugins and MCP servers must
 // not be loaded either (checked against a repository with hostile ones, see ai_command).
 
@@ -12,13 +12,14 @@ import "core:os"
 import "core:strings"
 import "core:sys/posix"
 
-AI_Kind :: enum {Claude, Opencode, Agy}
+AI_Kind :: enum {Claude, Copilot, Opencode, Agy}
 
 AI_INFO := [AI_Kind]struct {
 	title, exe: string,
 	accent:     u32,
 } {
 	.Claude   = {"Claude Code", "claude", 0xD97757},
+	.Copilot  = {"GitHub Copilot", "copilot", 0x8957E5},
 	.Opencode = {"opencode", "opencode", 0xFAB283},
 	.Agy      = {"Antigravity", "agy", 0x3186FF},
 }
@@ -86,6 +87,13 @@ ai_set :: proc(exe: string) {
 		_ = os.write_entire_file(ai_pref_path(), transmute([]u8)exe)
 	}
 	ai_show()
+}
+
+// Its own program is an optional package of the npm one.
+copilot_cli_install :: proc() {
+	npm_install("Copilot CLI をインストール中…", {"@github/copilot"}, proc(ok: bool, out: string) {
+		toast("Copilot CLI を入れました。質問できます" if ok else job_error(out))
+	}, optional = true)
 }
 
 ai_clear :: proc() {
@@ -183,6 +191,15 @@ ai_command :: proc(exe, question: string) -> (c: AI_Command) {
 		append(&c.argv, "--output-format", "stream-json", "--verbose", "--include-partial-messages")
 		if ai.session != "" do append(&c.argv, "--resume", ai.session)
 		c.stdin = question
+	case .Copilot:
+		// in a folder nobody trusted it leaves out hooks and MCP servers itself; only these tools exist for it
+		append(&c.argv, "--output-format", "json", "--stream", "on", "--available-tools", "view", "grep", "glob")
+		append(&c.argv, "--deny-tool", "shell", "write", "--no-custom-instructions", "--disable-builtin-mcps")
+		append(&c.argv, "--no-ask-user", "--no-auto-update", "--disallow-temp-dir")
+		if ai.session != "" do append(&c.argv, "--session-id", ai.session)
+		@(static) copilot_env := [][2]string{{"COPILOT_ALLOW_ALL", "0"}} // its "true" would trust the folder and every tool
+		c.env = copilot_env
+		c.stdin = question
 	case .Opencode:
 		// --standalone: a server already running in the background would ignore these settings
 		append(&c.argv, "run", "--standalone", "--agent", "seoritsu", "--format", "json")
@@ -233,6 +250,7 @@ ai_submit :: proc(q: string) {
 	exe := find_app(AI_INFO[ai.kind].exe)
 	if exe == "" {
 		ai_say(fmt.tprintf("%s コマンドが見つかりません。", AI_INFO[ai.kind].exe))
+		if ai.kind == .Copilot do copilot_cli_install()
 		return
 	}
 	defer delete(exe)
@@ -378,6 +396,18 @@ ai_line :: proc(line: string) {
 			msg := str(obj(v, "result"))
 			if errs, ok := obj(v, "errors").(json.Array); ok && msg == "" && len(errs) > 0 do msg = str(errs[0])
 			ai_fail(msg if msg != "" else str(obj(v, "subtype")))
+		}
+	case .Copilot:
+		d := obj(v, "data")
+		switch type {
+		case "assistant.message_start": ai_paragraph()
+		case "assistant.message_delta": ai_say(str(obj(d, "deltaContent")))
+		case "tool.execution_start": ai_set_tool(str(obj(d, "toolName")))
+		case "session.error": ai_fail(str(obj(d, "message")))
+		case "result":
+			if num(obj(v, "exitCode")) != 0 do return
+			ai_set_session(str(obj(v, "sessionId")))
+			ai.done = true
 		}
 	case .Opencode: // whole paragraphs, not pieces of text
 		part := obj(v, "part")

@@ -68,15 +68,28 @@ COMMANDS := [?]Cmd {
 	{"閉じたタブを開き直す", 't', {.Ctrl, .Shift}, proc(b: ^Buffer) {reopen_closed()}, false},
 	{"すべてのタブを閉じる", 0, {}, proc(b: ^Buffer) {close_tabs(proc(i: int) -> bool {return true})}, false},
 	{"ブランチを切り替え", 0, {}, proc(b: ^Buffer) {branch_picker()}, false},
-	{"git: すべてステージしてコミット", 0, {}, proc(b: ^Buffer) {git_commit_prompt()}, false},
-	{"git: ステージ済みをコミット", 0, {}, proc(b: ^Buffer) {git_commit_staged_prompt()}, false},
+	{"git: コミット", 0, {}, proc(b: ^Buffer) {git_commit_prompt()}, false},
+	{"git: コミットしてプッシュ", 0, {}, proc(b: ^Buffer) {git_commit(push = true)}, false},
 	{"git: プッシュ", 0, {}, proc(b: ^Buffer) {git_push()}, false},
 	{"git: プル", 0, {}, proc(b: ^Buffer) {git_pull()}, false},
+	{"git: プルして統合 (マージ)", 0, {}, proc(b: ^Buffer) {git_pull(merge = true)}, false},
+	{"git: リモートを確認 (フェッチ)", 0, {}, proc(b: ^Buffer) {git_fetch()}, false},
+	{"git: 最後のコミットを取り消す", 0, {}, proc(b: ^Buffer) {git_undo_commit()}, false},
+	{"git: リポジトリを作る", 0, {}, proc(b: ^Buffer) {if git_branch == "" do git_init(); else do toast("もう git リポジトリです")}, false},
+	{"GitHub: ログイン", 0, {}, proc(b: ^Buffer) {gh_login()}, false},
+	{"GitHub: リポジトリを作って公開", 0, {}, proc(b: ^Buffer) {if git_remote == "" do gh_publish_picker(); else do toast("もうリモートがあります")}, false},
+	{"GitHub: リポジトリをクローン", 0, {}, proc(b: ^Buffer) {gh_clone_picker()}, false},
+	{"GitHub: プルリクエストを作る", 0, {}, proc(b: ^Buffer) {gh_pull_request()}, false},
+	{"GitHub: ブラウザで開く", 0, {}, proc(b: ^Buffer) {gh_open_web()}, false},
 	{"git: この変更を元に戻す", 0, {}, proc(b: ^Buffer) {git_revert_hunk(b)}, true},
 	{"git: 次の変更へ", K_F7, {}, proc(b: ^Buffer) {goto_change(b, 1)}, true},
 	{"git: 前の変更へ", K_F7, {.Shift}, proc(b: ^Buffer) {goto_change(b, -1)}, true},
 	{"git: 変更前を表示", 0, {}, proc(b: ^Buffer) {git_show_old(b)}, true},
 	{"git: この行の blame", 0, {}, proc(b: ^Buffer) {git_blame_line(b)}, true},
+	{"Copilot: 有効にする / ログイン", 0, {}, proc(b: ^Buffer) {copilot_login()}, false},
+	{"Copilot: 無効にする", 0, {}, proc(b: ^Buffer) {copilot_disable()}, false},
+	{"拡張機能", 'x', {.Ctrl, .Shift}, proc(b: ^Buffer) {ext_toggle()}, false},
+	{"テーマを選ぶ", 0, {}, proc(b: ^Buffer) {theme_picker()}, false},
 	{"ミニマップの表示切替", 'm', {.Ctrl, .Alt}, proc(b: ^Buffer) {app.minimap = !app.minimap}, false},
 	{"折り返しの切替", 'z', {.Alt}, proc(b: ^Buffer) {app.wrap = !app.wrap; if b != nil do ensure_visible(b)}, false},
 	{"折りたたむ", '{', {.Ctrl, .Shift}, proc(b: ^Buffer) {fold_here(b)}, true},
@@ -122,7 +135,9 @@ COMMANDS := [?]Cmd {
 	{"すべての一致をカーソルで選択", 'l', {.Ctrl, .Shift}, proc(b: ^Buffer) {select_all_occurrences(b)}, true},
 	{"上にカーソルを追加", K_UP, {.Ctrl, .Alt}, proc(b: ^Buffer) {add_caret_vertical(b, -1)}, true},
 	{"下にカーソルを追加", K_DOWN, {.Ctrl, .Alt}, proc(b: ^Buffer) {add_caret_vertical(b, 1)}, true},
-	{"フォーマット", 'i', {.Ctrl, .Shift}, proc(b: ^Buffer) {if !lsp_format_only(b) do toast("フォーマッタがありません")}, true},
+	{"フォーマット", 'i', {.Ctrl, .Shift}, proc(b: ^Buffer) {format_now(b)}, true},
+	{"整形: 保存時の自動整形を切り替え", 0, {}, proc(b: ^Buffer) {format_toggle()}, false},
+	{"整形: このプロジェクトを信頼する", 0, {}, proc(b: ^Buffer) {project_trust()}, false},
 	{"行末の空白を削除", 0, {}, proc(b: ^Buffer) {trim_trailing(b)}, true},
 	// search
 	{"検索", 'f', {.Ctrl}, proc(b: ^Buffer) {start_input(b, .Find)}, true},
@@ -205,6 +220,12 @@ on_key :: proc(ev: Ev) {
 	}
 	if panel_clip_key(ev) do return
 	b := cur_buf()
+	if device.on {
+		if ev.key == K_ESCAPE do device_close()
+		return
+	}
+	// Tab takes Copilot's gray text, Enter the completion list's entry
+	if ev.key == K_TAB && ev.mods == {} && app.mode == .Edit && !app.panel_focus && copilot_accept(b) do return
 	// popups that eat keys first
 	if app.mode == .Edit && app.comp_on && b != nil {
 		n := len(app.shown)
@@ -241,6 +262,7 @@ on_key :: proc(ev: Ev) {
 		if len(b.extra) > 0 do clear(&b.extra)
 		else do b.anchor = b.cur
 		app.sig = ""
+		copilot_clear()
 	case K_LEFT, K_RIGHT, K_UP, K_DOWN, K_PAGEUP, K_PAGEDOWN, K_HOME, K_END, K_BACKSPACE, K_DELETE, K_RETURN, K_KP_ENTER, K_TAB, K_ISO_LEFT_TAB:
 		if len(b.extra) > 0 do b.want_x = -1
 		each_caret(b, caret_key)
@@ -406,12 +428,6 @@ trim_trailing :: proc(b: ^Buffer) {
 		}
 	}
 	b.cur, b.anchor = clamp_pos(b, b.cur), clamp_pos(b, b.anchor)
-}
-
-lsp_format_only :: proc(b: ^Buffer) -> bool {
-	if !lsp_format(b) do return false
-	app.format_only[b] = true
-	return true
 }
 
 // ---------------------------------------------------------------------------

@@ -6,10 +6,15 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 
-git_branch: string
+git_branch: string // "" = not a repository, "HEAD" = detached
+git_root: string
+git_remote: string // its URL, "" = none
+git_upstream, git_unborn: bool // the branch is on the remote / has no commit yet
+git_ahead, git_behind: int
 git_status: map[string]u8 // abs path -> 'M' modified, 'A' added/untracked, 'D' deleted (dirs: worst child)
 
 git_status_refresh :: proc() {
@@ -19,19 +24,27 @@ git_status_refresh :: proc() {
 	for c in git_changes do delete(c.path)
 	clear(&git_changes)
 	delete(git_branch)
-	git_branch = ""
-	_, top, _, err := os.process_exec({command = {"git", "-C", project_root, "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"}}, context.temp_allocator)
-	if err != nil do return
-	lines := strings.split_lines(strings.trim_space(string(top)), context.temp_allocator)
-	if len(lines) < 2 do return
-	root := lines[0]
-	git_branch = strings.clone(lines[1])
-	_, out, _, serr := os.process_exec({command = {"git", "-C", project_root, "status", "--porcelain", "-z", "--untracked-files=all"}}, context.temp_allocator)
+	delete(git_root)
+	delete(git_remote)
+	git_branch, git_root, git_remote = "", "", ""
+	git_upstream, git_unborn, git_ahead, git_behind = false, false, 0, 0
+	st, top, _, err := os.process_exec({command = {"git", "-C", project_root, "rev-parse", "--show-toplevel"}}, context.temp_allocator)
+	if err != nil || st.exit_code != 0 do return
+	root := strings.trim_space(string(top))
+	if root == "" do return
+	git_root = strings.clone(root)
+	_, url, _, _ := os.process_exec({command = {"git", "-C", project_root, "config", "--get", "remote.origin.url"}}, context.temp_allocator)
+	git_remote = strings.clone(strings.trim_space(string(url)))
+	_, out, _, serr := os.process_exec({command = {"git", "-C", project_root, "status", "--porcelain", "--branch", "-z", "--untracked-files=all"}}, context.temp_allocator)
 	if serr != nil do return
 	// -z: names come raw, not quoted / escaped (Japanese file names)
 	entries := strings.split(string(out), "\x00", context.temp_allocator)
 	for i := 0; i < len(entries); i += 1 {
 		l := entries[i]
+		if i == 0 && strings.has_prefix(l, "## ") {
+			git_head(l[3:])
+			continue
+		}
 		if len(l) < 4 do continue
 		xy := l[:2]
 		p := l[3:]
@@ -49,6 +62,24 @@ git_status_refresh :: proc() {
 	}
 }
 
+// "main...origin/main [ahead 1, behind 2]", "No commits yet on main", "HEAD (no branch)"
+git_head :: proc(line: string) {
+	s := line
+	if strings.has_prefix(s, "No commits yet on ") do s, git_unborn = s[len("No commits yet on "):], true
+	if i := strings.index(s, " ["); i >= 0 {
+		info := strings.trim_suffix(s[i + 2:], "]")
+		s = s[:i]
+		git_upstream = info != "gone"
+		for part in strings.split(info, ", ", context.temp_allocator) {
+			if strings.has_prefix(part, "ahead ") do git_ahead, _ = strconv.parse_int(part[6:])
+			if strings.has_prefix(part, "behind ") do git_behind, _ = strconv.parse_int(part[7:])
+		}
+	} else do git_upstream = strings.contains(s, "...")
+	if i := strings.index(s, "..."); i >= 0 do s = s[:i]
+	if i := strings.index_byte(s, ' '); i >= 0 do s = s[:i]
+	git_branch = strings.clone(s)
+}
+
 git_color :: proc(path: string, fallback: Color) -> Color {
 	switch git_status[path] {
 	case 'M': return col("modified")
@@ -64,7 +95,7 @@ git_color :: proc(path: string, fallback: Color) -> Color {
 
 ACTIVITY_W :: 44 // unscaled
 
-Activity :: enum {Files, Search, Git, Outline, AI, Terminal, Commands}
+Activity :: enum {Files, Search, Git, Outline, AI, Extensions, Terminal, Commands}
 
 activity_row :: proc(a: Activity) -> Rect {
 	S := app.S
@@ -88,6 +119,7 @@ activity_tip :: proc(a: Activity) -> string {
 	case .Git: return "git"
 	case .Outline: return "アウトライン"
 	case .AI: return "AI パネル"
+	case .Extensions: return "拡張機能とテーマ"
 	case .Terminal: return "ターミナル"
 	case .Commands: return "コマンドパレット"
 	}
@@ -101,6 +133,7 @@ activity_icon :: proc(a: Activity) -> rune {
 	case .Git: return 0xf126
 	case .Outline: return 0xf03a
 	case .AI: return 0xe6a9
+	case .Extensions: return 0xf12e
 	case .Terminal: return 0xf120
 	case .Commands: return 0xf0c9
 	}
@@ -114,6 +147,7 @@ activity_active :: proc(a: Activity) -> bool {
 	case .Git: return app.panel_on && app.panel_mode == .Git
 	case .Outline: return app.panel_on && app.panel_mode == .Outline
 	case .AI: return app.panel_on && app.panel_mode == .AI
+	case .Extensions: return app.panel_on && app.panel_mode == .Extensions
 	case .Terminal: return term.on
 	case .Commands: return app.mode == .Picker && app.pick_kind == .Commands
 	}
@@ -132,6 +166,7 @@ activity_run :: proc(a: Activity) {
 	case .Git: git_panel_toggle()
 	case .Outline: outline_toggle()
 	case .AI: ai_toggle()
+	case .Extensions: ext_toggle()
 	case .Terminal: term_toggle()
 	case .Commands: open_palette()
 	}
@@ -191,15 +226,16 @@ draw_start :: proc() {
 	r := app.editor
 	set_clip(r)
 	w := min(520 * S, r.w - 48 * S)
-	h := min(440 * S, r.h - 48 * S)
+	h := min(492 * S, r.h - 48 * S)
 	x, y := r.x + (r.w - w) / 2, r.y + (r.h - h) / 2
 	card := Rect{x, y, w, h}
 	rrect(card, 12 * S, col("panel.background"))
 	rrect(card, 12 * S, col("border"), max(S, 1))
 	text(x + 32 * S, y + 56 * S, "Seoritsu", app.ui * 3, col("text.accent"))
 	text(x + 32 * S, y + 88 * S, "Zed の設定と言語サーバーを使う、軽いコードエディタ", app.ui, col("text.muted"))
-	button :: proc(by, S, x, w: f32, icon: rune, label, hint: string, run: proc()) {
+	button :: proc(by, S, x, w, end: f32, icon: rune, label, hint: string, run: proc()) {
 		br := Rect{x + 32 * S, by, w - 64 * S, 44 * S}
+		if br.y + br.h > end do return // a low window: no room
 		if contains(br, app.mx, app.my) do rrect(br, 8 * S, col("element.hover"))
 		else do rrect(br, 8 * S, col("editor.background"))
 		rrect(br, 8 * S, col("border.variant"), max(S, 1))
@@ -210,15 +246,16 @@ draw_start :: proc() {
 		text(br.x + br.w - hw - 14 * S, baseline(br, sz), hint, sz, col("text.muted"))
 		append(&status_buttons, Ui_Button{br, run})
 	}
-	by := y + 124 * S
-	button(by, S, x, w, 0xf07b, "フォルダを開く", "Ctrl+O", proc() {open_folder_prompt()})
-	button(by + 52 * S, S, x, w, 0xf15b, "ファイルを開く", "Ctrl+P", proc() {
+	by, end := y + 124 * S, y + h - 40 * S
+	button(by, S, x, w, end, 0xf07b, "フォルダを開く", "Ctrl+O", proc() {open_folder_prompt()})
+	button(by + 52 * S, S, x, w, end, 0xf15b, "ファイルを開く", "Ctrl+P", proc() {
 		if project_root == "" do open_file_prompt()
 		else do open_files_picker()
 	})
-	button(by + 104 * S, S, x, w, 0xf013, "最近のプロジェクト", "Ctrl+Alt+O", proc() {recent_picker()})
-	button(by + 156 * S, S, x, w, 0xf15b, "新しいファイル", "Ctrl+N", proc() {new_file_prompt()})
-	button(by + 208 * S, S, x, w, 0xf2d0, "新しいウィンドウ", "Ctrl+Shift+N", proc() {new_window()})
+	button(by + 104 * S, S, x, w, end, 0xf013, "最近のプロジェクト", "Ctrl+Alt+O", proc() {recent_picker()})
+	button(by + 156 * S, S, x, w, end, 0xf15b, "新しいファイル", "Ctrl+N", proc() {new_file_prompt()})
+	button(by + 208 * S, S, x, w, end, 0xf09b, "GitHub からクローン", "", gh_clone_picker)
+	button(by + 260 * S, S, x, w, end, 0xf2d0, "新しいウィンドウ", "Ctrl+Shift+N", proc() {new_window()})
 	text(x + 32 * S, y + h - 24 * S, "Ctrl+Shift+P  コマンドパレット", app.ui - i32(S), col("text.muted"))
 	reset_clip()
 }
@@ -316,12 +353,13 @@ panel_reveal :: proc(path: string) {
 	panel_scroll_to_sel()
 }
 
-panel_scroll_to_sel :: proc() {
+panel_scroll_to_sel :: proc(top: f32 = 0) {
 	if app.panel.h == 0 do return // before the first layout there is no height to scroll in
 	rh := PANEL_ROW * app.S
 	y := f32(app.panel_sel) * rh
 	if y < app.panel_scroll do app.panel_scroll = y
-	if y + rh > app.panel_scroll + app.panel.h - PANEL_TOP * app.S do app.panel_scroll = y + rh - app.panel.h + PANEL_TOP * app.S
+	h := app.panel.y + app.panel.h - (top if top > 0 else app.panel.y + PANEL_TOP * app.S)
+	if y + rh > app.panel_scroll + h do app.panel_scroll = y + rh - h
 }
 
 panel_set_expanded :: proc(path: string, open: bool) {
@@ -345,6 +383,15 @@ panel_key :: proc(ev: Ev) {
 		switch ev.key {
 		case K_ESCAPE: app.panel_focus = false
 		case K_RETURN, K_KP_ENTER: ai_prompt()
+		}
+		return
+	}
+	if app.panel_mode == .Extensions {
+		switch ev.key {
+		case K_ESCAPE: app.panel_focus = false
+		case K_RETURN, K_KP_ENTER: ext_search_prompt()
+		case K_DOWN: app.panel_scroll += EXT_ROW * app.S
+		case K_UP: app.panel_scroll = max(app.panel_scroll - EXT_ROW * app.S, 0)
 		}
 		return
 	}

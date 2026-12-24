@@ -293,7 +293,7 @@ exec_switch :: proc() {
 // ---------------------------------------------------------------------------
 // git
 
-// shortcut: runs synchronously (the window waits); fine for local commands, push/pull may pause a few seconds.
+// Quick local commands: the window waits. Everything else goes through git_job.
 git_run :: proc(args: ..string) -> (ok: bool, msg: string) {
 	cmd := make([dynamic]string, context.temp_allocator)
 	append(&cmd, "env", "GIT_TERMINAL_PROMPT=0", "git", "-C", project_root)
@@ -342,34 +342,6 @@ git_switch :: proc(name: string) {
 	if name == git_branch do return
 	ok, msg := git_run("switch", name)
 	toast(fmt.tprintf("%s に切り替えました", name) if ok else msg)
-	after_git()
-}
-
-git_commit_prompt :: proc() {
-	if git_branch == "" {
-		toast("git リポジトリではありません")
-		return
-	}
-	prompt_open("コミットメッセージ (すべての変更をステージしてコミット)", 0xe729, "", proc(q: string) {
-		if strings.trim_space(q) == "" do return
-		if ok, msg := git_run("add", "-A"); !ok {
-			toast(msg)
-			return
-		}
-		ok, msg := git_run("commit", "-m", q)
-		toast("コミットしました" if ok else msg)
-		after_git()
-	})
-}
-
-git_push :: proc() {
-	ok, msg := git_run("push")
-	toast("プッシュしました" if ok else msg)
-}
-
-git_pull :: proc() {
-	ok, msg := git_run("pull", "--ff-only")
-	toast("プルしました" if ok else msg)
 	after_git()
 }
 

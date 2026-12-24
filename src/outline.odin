@@ -6,7 +6,7 @@ package main
 
 import "core:strings"
 
-Panel_Mode :: enum {Files, Outline, Git, AI}
+Panel_Mode :: enum {Files, Outline, Git, AI, Extensions}
 
 outline: struct {
 	items:   [dynamic]Pick,
@@ -60,8 +60,9 @@ draw_panel_tabs :: proc() {
 	S := app.S
 	r := app.panel
 	x := r.x + 4 * S
-	LABELS := [Panel_Mode]string{.Files = "ファイル", .Outline = "アウトライン", .Git = "git", .AI = "AI"}
+	LABELS := [Panel_Mode]string{.Files = "ファイル", .Outline = "アウトライン", .Git = "git", .AI = "AI", .Extensions = "拡張"}
 	for m in Panel_Mode {
+		if m == .Extensions do continue // no room for it; it has its own icon in the rail
 		label := LABELS[m]
 		w := f32(text_width(label, app.ui - i32(S), true)) + 12 * S
 		br := Rect{x, r.y + 4 * S, w, (PANEL_TABS - 8) * S}

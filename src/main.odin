@@ -197,11 +197,8 @@ close_tab :: proc(i: int) {
 }
 
 save :: proc(b: ^Buffer) {
-	if zed.format_save && lsp_format(b) {
-		app.saving[b] = ticks_ms() + 2000
-	} else {
-		finish_save(b)
-	}
+	app.saving[b] = ticks_ms() + 4000
+	if !format_on_save(b) || !format_start(b) do finish_save(b)
 }
 
 // Zed's "autosave": on focus loss / quit, write what changed.
@@ -615,7 +612,16 @@ on_mouse :: proc(ev: Ev) {
 		}
 	case .Down:
 		app.hover = ""
+		if device.on { // the card is the only thing that takes clicks
+			if ev.button == 1 do status_click(x, y)
+			return
+		}
 		if menu_click(x, y) do return
+		if app.mode == .Picker { // before the buttons it may cover
+			if r, ok := picker_row_at(x, y); ok do picker_choose(r)
+			else do app.mode = .Edit
+			return
+		}
 		if ev.button == 1 && activity_click(x, y) do return
 		if cur_buf() == nil && ev.button == 1 && status_click(x, y) do return
 		if len(panes) > 0 && app.mode == .Edit && y > app.titlebar.h && y < app.status.y && !(app.panel_on && contains(app.panel, x, y)) && !(term_on() && contains(term.rect, x, y)) {
@@ -635,6 +641,7 @@ on_mouse :: proc(ev: Ev) {
 		if ev.button == 3 && app.mode == .Edit {
 			if app.panel_on && contains(app.panel, x, y) {
 				if app.panel_mode == .AI do ai_menu(x, y)
+				if app.panel_mode == .Git do git_file_menu(x, y, git_row_at(y))
 				if app.panel_mode != .Files do return
 				app.panel_focus = true
 				panel_menu(x, y, int((y - app.panel.y - PANEL_TOP * S + app.panel_scroll) / (PANEL_ROW * S)) if y > app.panel.y + PANEL_TOP * S else -1)
@@ -650,11 +657,6 @@ on_mouse :: proc(ev: Ev) {
 				}
 				editor_menu(x, y)
 			}
-			return
-		}
-		if app.mode == .Picker {
-			if r, ok := picker_row_at(x, y); ok do picker_choose(r)
-			else do app.mode = .Edit
 			return
 		}
 		if app.comp_on {
@@ -694,7 +696,11 @@ on_mouse :: proc(ev: Ev) {
 				return
 			}
 			if app.panel_mode == .Git {
-				if ev.button == 1 && y > app.panel.y + PANEL_TOP * S do git_panel_click(i, x)
+				if ev.button == 1 do git_panel_click(x, y)
+				return
+			}
+			if app.panel_mode == .Extensions {
+				ext_click(x, y)
 				return
 			}
 			if ev.button == 1 && y > app.panel.y + PANEL_TOP * S && i >= 0 && i < len(app.tree) {
@@ -929,6 +935,8 @@ draw_editor :: proc() {
 	defer b.ts_lo, b.ts_hi = 0, 0 // ts_lines lives in the frame's temp memory
 	sa, sz := order(b.anchor, b.cur)
 	tabw := f32(b.tab_size) * app.cell_w
+	ghost, ghost_on := copilot_ghost(b)
+	ghost_on = ghost_on && app.text_focus && app.preedit == ""
 	needle := string(app.input[:]) if app.mode == .Find || app.mode == .Replace else ""
 	in_block := block_state(b, min(first_line, len(b.lines) - 1))
 	cur_ind := len(indent_of(b, b.cur.line))
@@ -1066,6 +1074,7 @@ draw_editor :: proc() {
 				}
 				hs = hs[1:]
 			}
+			if ghost_on && l == b.cur.line && i == b.cur.col && i >= c0 do x += draw_ghost(ghost, tx + x, by)
 			if r == '\t' {
 				x = (math.floor(x / tabw) + 1) * tabw
 				continue
@@ -1082,6 +1091,7 @@ draw_editor :: proc() {
 		if tail {
 			for h in hs do if int(h.col) >= len(s) do x += draw_hint(h, tx, x, y, by)
 			x = max(x, x_in_line(b, l, len(s)))
+			if ghost_on && l == b.cur.line && b.cur.col == len(s) do x += draw_ghost(ghost, tx + x, by)
 			// folded block: a pill after the header line
 			if fold_at_line(b, l) >= 0 {
 				pw := f32(text_width("⋯", app.fs)) + 12 * S
@@ -1124,6 +1134,8 @@ draw_editor :: proc() {
 			ex := app.text.x - b.scroll_x + row_x(b, e[1])
 			fill({ex, y0 + f32(er - first) * app.line_h + 2 * S, max(2 * S, 2), app.line_h - 4 * S}, col("cursor"))
 		}
+		if ghost_on do draw_ghost_more(ghost, app.text.x - b.scroll_x, cy + app.line_h)
+		set_clip(app.text)
 		if app.text_focus && app.mode == .Edit do plat_text_input(true, {i32(cx / S), i32(cy / S), i32(2), i32(app.line_h / S)})
 	}
 	reset_clip()
@@ -1187,6 +1199,10 @@ draw_panel :: proc() {
 		draw_git_panel()
 		return
 	}
+	if app.panel_mode == .Extensions {
+		draw_extensions()
+		return
+	}
 	if app.panel_mode == .AI {
 		ai_draw()
 		return
@@ -1230,9 +1246,28 @@ draw_status :: proc() {
 	fill({0, r.y, r.w, 1}, col("border"))
 	bl := baseline(r, app.ui - 1)
 	sz := app.ui - i32(S)
+	b := cur_buf()
+	rx := r.w - 6 * S
+	rx -= status_button(rx, 0xf120, "", col("text.accent") if term.on else col("text.muted"), proc() {term_toggle()}, right = true) + 4 * S
+	cop := col("text.muted")
+	#partial switch copilot.state {
+	case .Ready: cop = col("text.accent")
+	case .Signed_Out, .Problem: cop = col("warning")
+	}
+	rx -= status_button(rx, 0xf4b8, "", cop, copilot_menu, right = true) + 4 * S
+	rx -= status_button(rx, 0xf036, "", col("text.accent") if format_enabled() else col("text.muted"), format_menu, right = true) + 4 * S
+	if b != nil {
+		lang := b.lang.name if b.lang != nil else "Plain Text"
+		rx -= f32(text_width(lang, sz, true)) + 10 * S
+		text(rx, bl, lang, sz, col("text.muted"))
+		rx -= 10 * S
+		lc := fmt.tprintf("Ln %d, Col %d", b.cur.line + 1, utf8.rune_count(b.lines[b.cur.line][:b.cur.col]) + 1)
+		rx -= status_button(rx, 0, lc, {}, proc() {if b := cur_buf(); b != nil do start_input(b, .Line)}, right = true)
+	}
+	set_clip({0, r.y, max(rx - 8 * S, 0), r.h}) // a narrow window: the left part gives way
 	x := 6 * S
 	x += status_button(x, 0xf0c9, "", col("text.accent") if app.panel_on else col("text.muted"), proc() {app.panel_on = !app.panel_on; app.panel_focus = false}) + 6 * S
-	b := cur_buf()
+	noted := app.toast != "" && ticks_ms() < app.toast_until // a message takes the place of the rest
 	if b != nil {
 		errs, warns := 0, 0
 		for d in b.diags {
@@ -1242,26 +1277,20 @@ draw_status :: proc() {
 		diag_open :: proc() {if b := cur_buf(); b != nil do diagnostics_picker(b)}
 		x += status_button(x, 0xf057, fmt.tprint(errs), col("error") if errs > 0 else col("text.muted"), diag_open)
 		x += status_button(x, 0xf071, fmt.tprint(warns), col("warning") if warns > 0 else col("text.muted"), diag_open) + 14 * S
-		if b.lang != nil && len(b.lang.servers) > 0 {
-			name := b.lang.servers[0]
-			s := servers[name] if name in servers else nil
-			state := "未検出" if name in servers && s == nil else (s.status if s != nil else "")
+		if name, s, known := lang_server(b); name != "" && !noted {
+			can := known && s == nil && server_package(name) != ""
+			state := "インストール" if can else "未検出" if known && s == nil else (s.status if s != nil else "")
 			if s != nil && s.dead do state = "停止"
 			label := name if state == "" else fmt.tprintf("%s · %s", name, state)
-			x += text(x, bl, label, sz, col("text.muted")) + 20 * S
+			if can do x += status_button(x, 0, label, {}, proc() {
+				if b := cur_buf(); b != nil do if name, _, _ := lang_server(b); name != "" do server_install(name)
+			}) + 14 * S
+			else do x += text(x, bl, label, sz, col("text.muted")) + 20 * S
 		}
 	}
-	rx := r.w - 6 * S
-	rx -= status_button(rx, 0xf120, "", col("text.accent") if term.on else col("text.muted"), proc() {term_toggle()}, right = true) + 4 * S
-	if b != nil {
-		lang := b.lang.name if b.lang != nil else "Plain Text"
-		rx -= f32(text_width(lang, sz, true)) + 10 * S
-		text(rx, bl, lang, sz, col("text.muted"))
-		rx -= 10 * S
-		lc := fmt.tprintf("Ln %d, Col %d", b.cur.line + 1, utf8.rune_count(b.lines[b.cur.line][:b.cur.col]) + 1)
-		status_button(rx, 0, lc, {}, proc() {if b := cur_buf(); b != nil do start_input(b, .Line)}, right = true)
-	}
-	if app.toast != "" && ticks_ms() < app.toast_until do text(x, bl, app.toast, sz, col("text.accent"))
+	if l := job_label(); l != "" && !noted do x += text(x, bl, l, sz, col("text.accent")) + 20 * S
+	if noted do text(x, bl, app.toast, sz, col("text.accent"))
+	reset_clip()
 }
 
 popup :: proc(r: Rect) {
@@ -1356,6 +1385,7 @@ frame :: proc() {
 	draw_signature()
 	draw_inputbar()
 	draw_picker()
+	draw_device()
 	draw_menu()
 }
 
@@ -1398,6 +1428,7 @@ main :: proc() {
 	}
 
 	ai_load()
+	copilot_start()
 
 	dump := os.get_env("SEORITSU_DUMP", context.allocator)
 	if dump != "" do zed.autosave = false // test runs must never write files
@@ -1441,6 +1472,7 @@ main :: proc() {
 			dirty = true
 		}
 		if b := cur_buf(); b != nil && ts_update(b, 8) do dirty = true
+		copilot_tick()
 		if dirty && plat_can_draw() {
 			buf, bw, bh := plat_begin()
 			if buf != nil {
@@ -1462,12 +1494,14 @@ main :: proc() {
 		fds := make([dynamic]posix.FD, context.temp_allocator)
 		lsp_fds(&fds)
 		term_fds(&fds)
+		job_fds(&fds)
 		if ai.busy do append(&fds, ai.fd)
 		timeout := -1
 		hover_wait := !app.hover_asked && contains(app.text, app.mx, app.my)
-		if hover_wait || app.toast != "" || len(app.saving) > 0 || dump != "" || app.search_due != 0 do timeout = 100
+		if hover_wait || app.toast != "" || len(app.saving) > 0 || len(jobs) > 0 || dump != "" || app.search_due != 0 do timeout = 100
 		if b := cur_buf(); b != nil && b.toks_due > 0 do timeout = 50
 		if b := cur_buf(); b != nil && app.panel_on && app.panel_mode == .Outline && (outline.buf != b || outline.version != b.version) do timeout = 100
+		if copilot.due != 0 do timeout = 30
 		if ai_animating() do timeout, dirty = 16, true
 		if b := cur_buf(); b != nil && b.ts_dirty do timeout = 0 // keep parsing in slices
 		alive, redraw, timed_out := plat_wait(timeout, fds[:])
@@ -1475,6 +1509,7 @@ main :: proc() {
 		if lsp_poll() do dirty = true
 		if term_poll_all() do dirty = true
 		if ai_poll() do dirty = true
+		if job_poll() do dirty = true
 		// buffer releases / frame callbacks also wake us: only real input means a redraw
 		if redraw || len(events) > 0 do dirty = true
 		_ = timed_out

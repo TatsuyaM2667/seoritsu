@@ -108,6 +108,11 @@ Grammar :: struct {
 @(private = "file") qcursor: rawptr
 @(private = "file") parse_deadline: i64
 
+// Languages that had no grammar may have one now.
+ts_forget_missing :: proc() {
+	for k, g in grammars do if g == nil do delete_key(&grammars, k)
+}
+
 // Grammar + highlight query of a language, loaded on first use.
 grammar_for :: proc(l: ^Language) -> ^Grammar {
 	if l == nil || l.wasm_path == "" do return nil

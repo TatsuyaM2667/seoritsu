@@ -35,6 +35,7 @@ SETTINGS := [?]Setting {
 	{section = "git", name = "inline_blame", label = "今の行を誰がいつ変えたかを行末に表示", on = &app.blame},
 	{section = "ツール", label = "AI パネルの AI", value = proc() -> string {return AI_INFO[ai.kind].title}, run = ai_choose},
 	{label = "外部ターミナル", value = proc() -> string {t := filepath_base(terminal_app()); return t if t != "" else "なし"}, run = choose_terminal},
+	{label = "キーの割り当て", value = proc() -> string {return "変更"}, run = keymap_picker},
 	{label = "この言語のスニペット", hint = "開いているファイルの言語", value = proc() -> string {return "編集"}, run = snippets_edit},
 }
 

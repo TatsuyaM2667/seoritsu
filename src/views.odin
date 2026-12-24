@@ -18,7 +18,7 @@ import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 
-View_Kind :: enum {Diff, History, Picture, Markdown, Settings}
+View_Kind :: enum {Diff, History, Picture, Markdown, Settings, GitHub}
 
 Tab_View :: struct {
 	kind:             View_Kind,
@@ -28,9 +28,10 @@ Tab_View :: struct {
 	hist:             History,
 	pic:              Picture,
 	md:               Markdown,
+	gh:               GH_View,
 }
 
-VIEW_ICONS := [View_Kind]rune{.Diff = 0xf0ec, .History = 0xf1da, .Picture = 0xf03e, .Markdown = 0xf02d, .Settings = 0xf013}
+VIEW_ICONS := [View_Kind]rune{.Diff = 0xf0ec, .History = 0xf1da, .Picture = 0xf03e, .Markdown = 0xf02d, .Settings = 0xf013, .GitHub = 0xf09b}
 
 cur_tab :: proc() -> ^Buffer {return app.bufs[app.active] if app.active < len(app.bufs) else nil}
 
@@ -65,6 +66,7 @@ view_free :: proc(b: ^Buffer) {
 	delete(v.pic.fit)
 	delete(v.pic.note)
 	md_clear(&v.md)
+	gh_view_clear(&v.gh)
 	delete(b.lines)
 	delete(b.path)
 	free(v)
@@ -134,6 +136,7 @@ draw_view :: proc(v: ^Tab_View) {
 	case .Picture: draw_picture(v, r)
 	case .Markdown: draw_markdown(v, r)
 	case .Settings: draw_settings(v, r)
+	case .GitHub: draw_github(v, r)
 	}
 	set_clip(r)
 	if v.height > r.h {
@@ -161,6 +164,7 @@ draw_view_bar :: proc(v: ^Tab_View) {
 		button(&x, "次", proc() {diff_jump(cur_view(), 1)}, 0xf078)
 		button(&x, "前", proc() {diff_jump(cur_view(), -1)}, 0xf077)
 		button(&x, "変更だけ" if d.full else "全体", proc() {d := &cur_view().diff; d.full = !d.full; diff_rows(d)})
+		if strings.has_prefix(d.old_rev, "/") do button(&x, "この版に戻す", saves_restore, 0xf0e2)
 		if os.exists(d.path) do button(&x, "ファイルを開く", proc() {open_file(cur_view().diff.path)})
 	case .History:
 		title = "コミットの履歴" if v.hist.path == "" else fmt.tprintf("%s の履歴", rel_path(v.hist.path))
@@ -177,6 +181,11 @@ draw_view_bar :: proc(v: ^Tab_View) {
 	case .Markdown:
 		title = fmt.tprintf("%s のプレビュー", rel_path(v.md.path))
 		button(&x, "編集", proc() {open_file(cur_view().md.path)}, 0xf040)
+	case .GitHub:
+		title = strings.trim_prefix(github_url(git_remote), "https://github.com/")
+		button(&x, "更新", proc() {gh_view_load(cur_view())}, 0xf021)
+		button(&x, "新しい Issue", gh_new_issue, 0xf067)
+		button(&x, "プルリクエストを作る", gh_pull_request, 0xf126)
 	case .Settings:
 		title = "設定"
 		button(&x, "Zed の設定ファイルを開く", proc() {open_file(pj(zed.config, "settings.json"))})

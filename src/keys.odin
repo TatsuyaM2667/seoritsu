@@ -3,6 +3,7 @@ package main
 // Commands and key bindings. One table drives both the keyboard and the command
 // palette (Ctrl+Shift+P), so every command is reachable and shows its shortcut.
 
+import "core:fmt"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -20,6 +21,9 @@ K_F12 :: 0xffc9
 K_F2_ :: 0xffbf
 K_F7 :: 0xffc4
 K_F8 :: 0xffc5
+K_F4 :: 0xffc1
+K_F9 :: 0xffc6
+K_F11 :: 0xffc8
 
 // key event being handled (each_caret callbacks can't capture it)
 kev: Ev
@@ -91,8 +95,26 @@ COMMANDS := [?]Cmd {
 	{"git: 最後のコミットに加える (amend)", 0, {}, proc(b: ^Buffer) {git_amend()}, false},
 	{"git: 変更を退避 (stash)", 0, {}, proc(b: ^Buffer) {git_stash()}, false},
 	{"git: 退避した変更を戻す", 0, {}, proc(b: ^Buffer) {git_stash_pop()}, false},
-	{"実行 (前と同じもの)", K_F5, {}, proc(b: ^Buffer) {task_again()}, false},
-	{"実行するものを選ぶ", K_F5, {.Shift}, proc(b: ^Buffer) {task_picker()}, false},
+	{"実行 (前と同じもの)", K_F5, {}, proc(b: ^Buffer) {if dbg.on do dbg_continue(); else do task_again()}, false},
+	{"実行するものを選ぶ", K_F5, {.Shift}, proc(b: ^Buffer) {if dbg.on do dbg_stop(); else do task_picker()}, false},
+	{"デバッグ: 開始 / 続ける", K_F4, {}, proc(b: ^Buffer) {dbg_start()}, false},
+	{"デバッグ: 次の行へ", K_F10, {}, proc(b: ^Buffer) {dbg_over()}, false},
+	{"デバッグ: 関数の中へ", K_F11, {}, proc(b: ^Buffer) {dbg_into()}, false},
+	{"デバッグ: 関数の外へ", K_F11, {.Shift}, proc(b: ^Buffer) {dbg_outof()}, false},
+	{"デバッグ: 一時停止", 0, {}, proc(b: ^Buffer) {dbg_pause()}, false},
+	{"デバッグ: 終了", 0, {}, proc(b: ^Buffer) {dbg_stop()}, false},
+	{"デバッグ: 式を計算", 0, {}, proc(b: ^Buffer) {dbg_eval_prompt()}, false},
+	{"デバッグ: パネル", 0, {}, proc(b: ^Buffer) {dbg_toggle()}, false},
+	{"ブレークポイントの切替", K_F9, {}, proc(b: ^Buffer) {break_toggle(b, b.cur.line)}, true},
+	{"ブレークポイントの条件", 0, {}, proc(b: ^Buffer) {break_condition(b)}, true},
+	{"競合: 次へ", 0, {}, proc(b: ^Buffer) {conflict_next(b)}, true},
+	{"競合: こちらを使う", 0, {}, proc(b: ^Buffer) {conflict_take(b, b.cur.line, .Ours)}, true},
+	{"競合: 相手を使う", 0, {}, proc(b: ^Buffer) {conflict_take(b, b.cur.line, .Theirs)}, true},
+	{"競合: 両方を使う", 0, {}, proc(b: ^Buffer) {conflict_take(b, b.cur.line, .Both)}, true},
+	{"保存の履歴", 0, {}, proc(b: ^Buffer) {saves_picker(b)}, true},
+	{"GitHub: PR・Issue・Actions の一覧", 0, {}, proc(b: ^Buffer) {gh_view_open()}, false},
+	{"GitHub: 新しい Issue", 0, {}, proc(b: ^Buffer) {if github_url(git_remote) != "" do gh_new_issue(); else do toast("GitHub のリポジトリではありません")}, false},
+	{"キーの割り当てを変える", 0, {}, proc(b: ^Buffer) {keymap_picker()}, false},
 	{"設定", ',', {.Ctrl}, proc(b: ^Buffer) {settings_open()}, false},
 	{"プレビュー (Markdown / SVG)", 'v', {.Ctrl, .Shift}, proc(b: ^Buffer) {preview_open(b)}, true},
 	{"この言語のスニペットを編集", 0, {}, proc(b: ^Buffer) {snippets_edit()}, true},
@@ -186,12 +208,13 @@ key_label :: proc(c: Cmd) -> string {
 	case K_DOWN: strings.write_string(&sb, "↓")
 	case K_LEFT: strings.write_string(&sb, "←")
 	case K_RIGHT: strings.write_string(&sb, "→")
-	case K_F3: strings.write_string(&sb, "F3")
-	case K_F5: strings.write_string(&sb, "F5")
-	case K_F7: strings.write_string(&sb, "F7")
-	case K_F8: strings.write_string(&sb, "F8")
-	case K_F12: strings.write_string(&sb, "F12")
-	case K_F2_: strings.write_string(&sb, "F2")
+	case 0xffbe ..= 0xffc9: fmt.sbprintf(&sb, "F%d", c.key - 0xffbd)
+	case K_PAGEUP: strings.write_string(&sb, "PageUp")
+	case K_PAGEDOWN: strings.write_string(&sb, "PageDown")
+	case K_HOME: strings.write_string(&sb, "Home")
+	case K_END: strings.write_string(&sb, "End")
+	case K_DELETE: strings.write_string(&sb, "Delete")
+	case K_BACKSPACE: strings.write_string(&sb, "Backspace")
 	case K_RETURN: strings.write_string(&sb, "Enter")
 	case ' ': strings.write_string(&sb, "Space")
 	case: strings.write_rune(&sb, rune(c.key) - 32 if c.key >= 'a' && c.key <= 'z' else rune(c.key))
@@ -215,6 +238,10 @@ cycle_tab :: proc(d: int) {
 
 on_key :: proc(ev: Ev) {
 	kev = ev
+	if key_wait >= 0 {
+		keymap_key(ev)
+		return
+	}
 	if menu.on {
 		menu.on = false
 		if ev.key == K_ESCAPE do return

@@ -196,6 +196,12 @@ term_start :: proc() -> bool {
 	argv := term_argv()
 	cwd_dir := project_root if project_root != "" else (os.get_working_directory(context.temp_allocator) or_else "/")
 	cwd := strings.clone_to_cstring(cwd_dir, context.temp_allocator)
+	if app.W > 0 && app.line_h > 0 { // the real size from the start: programs that already printed don't wrap again
+		on := term.on
+		term.on = true
+		term_layout()
+		term.on = on
+	}
 	if term.cols == 0 do term_resize(80, 24)
 	ws := Winsize{u16(term.rows), u16(term.cols), 0, 0}
 	pid := posix.fork()
@@ -282,18 +288,16 @@ term_poll :: proc() -> bool {
 term_resize :: proc(cols, rows: int) {
 	cols, rows := max(cols, 2), max(rows, 1)
 	if cols == term.cols && rows == term.rows do return
-	remap :: proc(old: []Cell, oc, or_, nc, nr: int) -> []Cell {
+	remap :: proc(old: []Cell, oc, or_, nc, nr, shift: int) -> []Cell {
 		g := make([]Cell, nc * nr)
 		if len(old) == 0 do return g
-		// keep the bottom rows (where the prompt is)
-		shift := max(or_ - nr, 0)
 		for y in 0 ..< min(or_, nr) do for x in 0 ..< min(oc, nc) do g[y * nc + x] = old[(y + shift) * oc + x]
 		delete(old)
 		return g
 	}
-	shift := max(term.rows - rows, 0)
-	term.grid = remap(term.grid, term.cols, term.rows, cols, rows)
-	term.alt = remap(term.alt, term.cols, term.rows, cols, rows)
+	shift := max(term.cy - rows + 1, 0) // lower: the row of the cursor stays, and as much above it as fits
+	term.grid = remap(term.grid, term.cols, term.rows, cols, rows, shift)
+	term.alt = remap(term.alt, term.cols, term.rows, cols, rows, shift)
 	term.cols, term.rows, term.sel = cols, rows, {}
 	term.cy = clamp(term.cy - shift, 0, rows - 1)
 	term.cx = clamp(term.cx, 0, cols - 1)
@@ -498,7 +502,7 @@ csi :: proc(final: u8) {
 		if final == 'c' do term_write("\x1b[>0;0;0c")
 		return
 	}
-	term.wrap_pending = false
+	if final != 'm' && final != 'n' && final != 'c' do term.wrap_pending = false // a color at the end of a row must not undo the wrap
 	cols, rows := term.cols, term.rows
 	switch final {
 	case 'A': term.cy = max(term.cy - n, term.top if term.cy >= term.top else 0)

@@ -218,23 +218,23 @@ uri_path :: proc(u: string) -> string {
 	return string(out[:])
 }
 
-@(private = "file")
-write_all :: proc(s: ^Server, data: string) {
-	d := transmute([]u8)data
-	for len(d) > 0 && !s.dead {
-		n := posix.write(s.in_fd, raw_data(d), len(d))
+// One message with its header (also spoken by debug adapters). false: nobody reads any more.
+rpc_send :: proc(fd: posix.FD, body: string) -> bool {
+	d := transmute([]u8)fmt.tprintf("Content-Length: %d\r\n\r\n%s", len(body), body)
+	for len(d) > 0 {
+		n := posix.write(fd, raw_data(d), len(d))
 		if n <= 0 {
 			if posix.errno() == .EINTR || posix.errno() == .EAGAIN do continue
-			s.dead = true
-			return
+			return false
 		}
 		d = d[n:]
 	}
+	return true
 }
 
 @(private = "file")
 send :: proc(s: ^Server, body: string) {
-	write_all(s, fmt.tprintf("Content-Length: %d\r\n\r\n%s", len(body), body))
+	if !s.dead && !rpc_send(s.in_fd, body) do s.dead = true
 }
 
 notify :: proc(s: ^Server, method, params: string) {
@@ -486,7 +486,7 @@ apply_workspace_edit :: proc(s: ^Server, e: json.Value) -> int {
 	keep := app.active
 	n := 0
 	apply :: proc(s: ^Server, u: string, edits: json.Array, n: ^int) {
-		p, _ := filepath.abs(uri_path(u), context.temp_allocator)
+		p := abs_path(uri_path(u))
 		if !is_under(p, project_root) && find_buffer(p) == nil {
 			toast(fmt.tprintf("プロジェクト外のファイルへの編集を無視しました: %s", p))
 			return
@@ -550,7 +550,7 @@ lsp_poll :: proc() -> bool {
 			break
 		}
 		for {
-			body, ok := next_message(s)
+			body, ok := rpc_next(&s.rbuf)
 			if !ok do break
 			v, err := json.parse(transmute([]u8)body, parse_integers = true)
 			if err == .None {
@@ -563,9 +563,9 @@ lsp_poll :: proc() -> bool {
 	return changed
 }
 
-@(private = "file")
-next_message :: proc(s: ^Server) -> (string, bool) {
-	data := string(s.rbuf[:])
+// The next whole message of what was read so far.
+rpc_next :: proc(rbuf: ^[dynamic]u8) -> (string, bool) {
+	data := string(rbuf[:])
 	hdr_end := strings.index(data, "\r\n\r\n")
 	if hdr_end < 0 do return "", false
 	length := -1
@@ -576,12 +576,12 @@ next_message :: proc(s: ^Server) -> (string, bool) {
 	}
 	start := hdr_end + 4
 	if length < 0 { // malformed header: drop it, or nothing after it is ever read
-		remove_range(&s.rbuf, 0, start)
-		return next_message(s)
+		remove_range(rbuf, 0, start)
+		return rpc_next(rbuf)
 	}
 	if len(data) < start + length do return "", false
 	body := strings.clone(data[start:start + length], context.temp_allocator)
-	remove_range(&s.rbuf, 0, start + length)
+	remove_range(rbuf, 0, start + length)
 	return body, true
 }
 

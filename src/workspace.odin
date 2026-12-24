@@ -101,7 +101,7 @@ git_color :: proc(path: string, fallback: Color) -> Color {
 
 ACTIVITY_W :: 44 // unscaled
 
-Activity :: enum {Files, Search, Git, Outline, AI, Extensions, Terminal, Commands}
+Activity :: enum {Files, Search, Git, Debug, Outline, AI, Extensions, Terminal, Commands}
 
 activity_row :: proc(a: Activity) -> Rect {
 	S := app.S
@@ -123,6 +123,7 @@ activity_tip :: proc(a: Activity) -> string {
 	case .Files: return "プロジェクトパネル"
 	case .Search: return "プロジェクト内を検索"
 	case .Git: return "git"
+	case .Debug: return "デバッグ"
 	case .Outline: return "アウトライン"
 	case .AI: return "AI パネル"
 	case .Extensions: return "拡張機能とテーマ"
@@ -137,6 +138,7 @@ activity_icon :: proc(a: Activity) -> rune {
 	case .Files: return 0xf07c
 	case .Search: return 0xf002
 	case .Git: return 0xf126
+	case .Debug: return 0xf188
 	case .Outline: return 0xf03a
 	case .AI: return 0xe6a9
 	case .Extensions: return 0xf12e
@@ -151,6 +153,7 @@ activity_active :: proc(a: Activity) -> bool {
 	case .Files: return app.panel_on && app.panel_mode == .Files
 	case .Search: return app.mode == .Picker && app.pick_kind == .Search
 	case .Git: return app.panel_on && app.panel_mode == .Git
+	case .Debug: return app.panel_on && app.panel_mode == .Debug
 	case .Outline: return app.panel_on && app.panel_mode == .Outline
 	case .AI: return app.panel_on && app.panel_mode == .AI
 	case .Extensions: return app.panel_on && app.panel_mode == .Extensions
@@ -170,6 +173,7 @@ activity_run :: proc(a: Activity) {
 		}
 	case .Search: open_search()
 	case .Git: git_panel_toggle()
+	case .Debug: dbg_toggle()
 	case .Outline: outline_toggle()
 	case .AI: ai_toggle()
 	case .Extensions: ext_toggle()
@@ -415,6 +419,10 @@ panel_key :: proc(ev: Ev) {
 		case K_DOWN: app.panel_scroll += EXT_ROW * app.S
 		case K_UP: app.panel_scroll = max(app.panel_scroll - EXT_ROW * app.S, 0)
 		}
+		return
+	}
+	if app.panel_mode == .Debug {
+		if ev.key == K_ESCAPE do app.panel_focus = false
 		return
 	}
 	if app.panel_mode == .Git {

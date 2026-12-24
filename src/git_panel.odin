@@ -499,7 +499,8 @@ git_more_menu :: proc() {
 		cmd_item("git: 退避した変更を戻す"),
 		cmd_item("git: 最後のコミットに加える (amend)"),
 		cmd_item("git: 最後のコミットを取り消す"),
-		cmd_item("GitHub: プルリクエストを作る", sep = true),
+		cmd_item("GitHub: PR・Issue・Actions の一覧", sep = true),
+		cmd_item("GitHub: プルリクエストを作る"),
 		cmd_item("GitHub: ブラウザで開く"),
 		cmd_item("GitHub: リポジトリをクローン"),
 	})

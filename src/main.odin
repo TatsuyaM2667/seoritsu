@@ -146,7 +146,9 @@ goto_location :: proc(path: string, line, col: int, utf16: bool) {
 
 finish_save :: proc(b: ^Buffer) {
 	delete_key(&app.saving, b)
+	saves_before(b)
 	if buffer_save(b) {
+		saves_after(b)
 		lsp_saved(b)
 		git_refresh(b)
 		git_status_refresh()
@@ -159,8 +161,16 @@ finish_save :: proc(b: ^Buffer) {
 // ---------------------------------------------------------------------------
 // Files
 
+// filepath.abs knows only files that exist; a new one gets its path, too.
+abs_path :: proc(path: string, allocator := context.temp_allocator) -> string {
+	if p, err := filepath.abs(path, allocator); err == nil && p != "" do return p
+	dir, _ := os.get_working_directory(context.temp_allocator)
+	p, _ := filepath.clean(path if strings.has_prefix(path, "/") else pj(dir, path), allocator)
+	return p
+}
+
 open_file :: proc(path: string) -> ^Buffer {
-	abs, _ := filepath.abs(path, context.temp_allocator)
+	abs := abs_path(path)
 	for b, i in app.bufs do if b.path == abs && b.view == nil {
 		app.active = i
 		if app.panel_on do panel_reveal(abs)
@@ -721,6 +731,7 @@ on_mouse :: proc(ev: Ev) {
 				ext_click(x, y)
 				return
 			}
+			if app.panel_mode == .Debug do return // its rows are buttons
 			if ev.button == 1 && y > app.panel.y + PANEL_TOP * S && i >= 0 && i < len(app.tree) {
 				app.panel_sel = i
 				panel_press, press_at = i, {x, y} // click on release, drag on motion
@@ -736,6 +747,13 @@ on_mouse :: proc(ev: Ev) {
 				toggle_fold_line(b, l)
 				return
 			}
+		}
+		if gutter_hit(x, y) && dbg_language(b) {
+			if row := int(math.floor((y - app.text.y) / app.line_h + b.scroll_y)); row < row_count(b) {
+				l, _, _ := row_info(b, row)
+				break_toggle(b, l)
+			}
+			return
 		}
 		if app.minimap && x > app.text.x + app.text.w - minimap_w() {
 			minimap_click(b, y)
@@ -982,6 +1000,8 @@ draw_editor :: proc() {
 	}
 	br_a, br_z, br_ok := bracket_pair(b)
 	gi := 0
+	conflicted := len(conflicts_of(b)) > 0
+	at_line := dbg_line(b)
 	gutter_hot := contains(app.gutter, app.mx, app.my)
 	styles: []Style
 	prev_line := -1
@@ -1007,6 +1027,7 @@ draw_editor :: proc() {
 			num := fmt.tprint(l + 1)
 			nc := col("editor.active_line_number") if l == b.cur.line else col("editor.line_number")
 			text(app.gutter.x + app.gutter.w - 3 * app.cell_w - f32(text_width(num, app.fs, false)), by, num, app.fs, nc, false)
+			draw_break(b, l, y)
 			worst := 5
 			for d in b.diags do if d.a.line == l do worst = min(worst, d.severity)
 			if worst < 5 do rrect({app.gutter.x + app.gutter.w - 2.4 * app.cell_w, y + app.line_h / 2 - 3 * S, 6 * S, 6 * S}, 3 * S, diag_color(worst))
@@ -1027,6 +1048,8 @@ draw_editor :: proc() {
 		}
 
 		set_clip(app.text)
+		if conflicted do draw_conflict_back(b, l, y)
+		if l == at_line do fill({app.text.x, y, app.text.w, app.line_h}, with_alpha(col("warning"), 45))
 		for c in sels do if c[0] == c[1] && in_row(c[1], l, c0, c1, tail) {
 			fill({app.text.x, y, app.text.w, app.line_h}, col("editor.active_line.background"))
 			break
@@ -1121,6 +1144,7 @@ draw_editor :: proc() {
 				text(tx + x + app.cell_w + 6 * S, by, "⋯", app.fs, col("text.muted"))
 			}
 		}
+		on_buttons := conflicted && (conflict_at(b, l) or_else Conflict{a = -1}).a == l // the line with the conflict's buttons
 		// diagnostics: squiggles and the first message inline
 		shown_msg := false
 		for d in b.diags {
@@ -1129,14 +1153,15 @@ draw_editor :: proc() {
 			x1 := x_in_line(b, l, d.b.col) if in_row(d.b, l, c0, c1, tail) else x_in_line(b, l, c1)
 			if x1 <= x0 do x1 = x0 + app.cell_w
 			wave(tx + x0, tx + x1, y + app.line_h - 3 * S, diag_color(d.severity))
-			if zed.inline_diag && !app.wrap && !shown_msg && d.a.line == l && tail {
+			if zed.inline_diag && !app.wrap && !shown_msg && d.a.line == l && tail && !on_buttons {
 				shown_msg = true
 				msg, _ := strings.replace_all(d.message, "\n", "  ", context.temp_allocator)
 				c := diag_color(d.severity)
 				text(tx + max(x, x1) + 3 * app.cell_w, by, msg, app.fs, with_alpha(c, 170), false)
 			}
 		}
-		if app.blame && !shown_msg && !ghost_on && !app.wrap && tail && l == b.cur.line && app.text_focus && blame.buf == b && blame.line == l && blame.text != "" {
+		if on_buttons && tail do draw_conflict_buttons(b, l, tx + x, y)
+		if app.blame && !shown_msg && !on_buttons && !ghost_on && !app.wrap && tail && l == b.cur.line && app.text_focus && blame.buf == b && blame.line == l && blame.text != "" {
 			text(tx + max(x, x_in_line(b, l, len(s))) + 4 * app.cell_w, by, blame.text, app.ui - i32(S), col("text.placeholder"))
 		}
 	}
@@ -1224,6 +1249,10 @@ draw_panel :: proc() {
 	}
 	if app.panel_mode == .Git {
 		draw_git_panel()
+		return
+	}
+	if app.panel_mode == .Debug {
+		draw_debug()
 		return
 	}
 	if app.panel_mode == .Extensions {
@@ -1413,6 +1442,7 @@ frame :: proc() {
 	draw_inputbar()
 	draw_picker()
 	draw_device()
+	draw_key_wait()
 	draw_menu()
 }
 
@@ -1428,6 +1458,7 @@ dump_run: bool // debug run (SEORITSU_DUMP): writes no files
 
 main :: proc() {
 	zed_load()
+	keymap_load()
 	if !font_init(zed.font_family) {
 		fmt.eprintln("seoritsu: no usable font found")
 		os.exit(1)
@@ -1441,7 +1472,7 @@ main :: proc() {
 	project_root = ""
 	open_list: [dynamic]string
 	for a in os.args[1:] {
-		abs, _ := filepath.abs(a)
+		abs := abs_path(a, context.allocator)
 		if os.is_dir(abs) do project_root = abs
 		else do append(&open_list, abs)
 	}
@@ -1473,7 +1504,7 @@ main :: proc() {
 				p := pos_at(b, app.mx, app.my)
 				if p.col < len(b.lines[p.line]) && is_word_byte(b.lines[p.line][p.col]) {
 					app.hover_pos = p
-					lsp_hover(b, p)
+					if !dbg_hover(b, p) do lsp_hover(b, p)
 				}
 			}
 		}
@@ -1525,10 +1556,11 @@ main :: proc() {
 		lsp_fds(&fds)
 		term_fds(&fds)
 		job_fds(&fds)
+		dbg_fds(&fds)
 		if ai.busy do append(&fds, ai.fd)
 		timeout := -1
 		hover_wait := cur_buf() != nil && !app.hover_asked && contains(app.text, app.mx, app.my)
-		if hover_wait || app.toast != "" || len(app.saving) > 0 || len(jobs) > 0 || dump != "" || app.search_due != 0 do timeout = 100
+		if hover_wait || app.toast != "" || len(app.saving) > 0 || len(jobs) > 0 || dbg.bye != 0 || dump != "" || app.search_due != 0 do timeout = 100
 		if b := cur_buf(); b != nil && b.toks_due > 0 do timeout = 50
 		if b := cur_buf(); b != nil && app.panel_on && app.panel_mode == .Outline && (outline.buf != b || outline.version != b.version) do timeout = 100
 		if blame.due != 0 && (timeout < 0 || timeout > 100) do timeout = 100
@@ -1541,6 +1573,7 @@ main :: proc() {
 		if term_poll_all() do dirty = true
 		if ai_poll() do dirty = true
 		if job_poll() do dirty = true
+		if dbg_poll() do dirty = true
 		// buffer releases / frame callbacks also wake us: only real input means a redraw
 		if redraw || len(events) > 0 do dirty = true
 		_ = timed_out
@@ -1572,10 +1605,14 @@ main :: proc() {
 	}
 	// quitting: Zed-style autosave, otherwise keep unsaved work next to the file
 	if dump == "" do for b in all_bufs() do if b.dirty {
-		if zed.autosave && os.exists(b.path) do buffer_save(b)
+		if zed.autosave && os.exists(b.path) {
+			saves_before(b)
+			if buffer_save(b) do saves_after(b)
+		}
 		else do _ = os.write_entire_file(strings.concatenate({b.path, ".unsaved"}), transmute([]u8)buffer_text(b))
 	}
 	if dump == "" do session_save()
+	dbg_quit()
 	lsp_shutdown()
 	term_close_all()
 	ai_stop()

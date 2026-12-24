@@ -39,6 +39,10 @@ rev_name :: proc(rev: string) -> string {
 	case ":0": return "ステージ済み"
 	case "HEAD": return "最後のコミット"
 	}
+	if strings.has_prefix(rev, "/") { // a version of the local history: its name is the time
+		at, _ := strconv.parse_i64(filepath.base(rev))
+		return fmt.tprintf("%sの保存", ago(at))
+	}
 	return rev[:min(len(rev), 7)] if !strings.has_suffix(rev, "^") else "その前"
 }
 
@@ -104,12 +108,20 @@ diff_side :: proc(rev, path: string) -> (text: string, ok: bool) {
 		data, err := os.read_entire_file(path, context.temp_allocator)
 		return string(data), err == nil
 	}
+	if strings.has_prefix(rev, "/") {
+		data, err := os.read_entire_file(rev, context.temp_allocator)
+		return string(data), err == nil
+	}
 	return git_out("show", "--no-textconv", fmt.tprintf("%s:%s", rev, git_rel(path)))
 }
 
 // git's own diff: the same text shows the changes and stages one of them.
 @(private = "file")
 diff_patch :: proc(d: ^Diff) -> (string, bool) {
+	if strings.has_prefix(d.old_rev, "/") { // two files, no repository needed; git ends with 1 when they differ
+		st, out, _, err := os.process_exec({command = {"git", "diff", "--no-index", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--", d.old_rev, d.path}}, context.temp_allocator)
+		return string(out), err == nil && st.exit_code <= 1
+	}
 	args := make([dynamic]string, context.temp_allocator)
 	append(&args, "-c", "core.quotePath=false", "--literal-pathspecs", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/")
 	switch {

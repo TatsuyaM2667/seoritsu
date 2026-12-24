@@ -59,6 +59,21 @@ vt_parser :: proc(t: ^testing.T) {
 	term_feed(b[:1])
 	term_feed(b[1:])
 	testing.expect_value(t, row_text(2), "é")
+	// a color change at the end of a full row: the next character still wraps
+	term_reset()
+	term_feed(transmute([]u8)string("0123456789\x1b[90mX"))
+	testing.expect_value(t, row_text(0), "0123456789")
+	testing.expect_value(t, row_text(1), "X")
+	// a lower window keeps the row of the cursor, not the empty rows below it
+	term_reset()
+	term_resize(10, 8)
+	term_feed(transmute([]u8)string("one\r\ntwo\r\nthree"))
+	term_resize(10, 4)
+	testing.expect_value(t, row_text(0), "one")
+	testing.expect_value(t, term.cy, 2)
+	term_resize(10, 2)
+	testing.expect_value(t, row_text(0), "two")
+	testing.expect_value(t, row_text(term.cy), "three")
 }
 
 @(test)

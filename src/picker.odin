@@ -10,7 +10,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 
-Picker_Kind :: enum {Files, Commands, List, Search, Actions, Terminal, Projects, Branches, AI, Publish, Clone, Theme, Task, Symbols}
+Picker_Kind :: enum {Files, Commands, List, Search, Actions, Terminal, Projects, Branches, AI, Publish, Clone, Theme, Task, Symbols, Debug, Saves, Keys, Merge}
 
 Pick :: struct {
 	label, detail, path: string,
@@ -94,6 +94,14 @@ picker_choose :: proc(row: int) {
 		theme_set(p.path)
 	case .Task:
 		task_choose(p)
+	case .Debug:
+		dbg_choose(p)
+	case .Saves:
+		if b := cur_buf(); b != nil do diff_open(b.path, p.path, "")
+	case .Keys:
+		keymap_choose(p.cmd)
+	case .Merge:
+		gh_merge(p.raw, p.path)
 	}
 }
 

@@ -193,7 +193,10 @@ buffer_reload :: proc(b: ^Buffer) -> bool {
 	if text == buffer_text(b) && !b.crlf do return false
 	last := len(b.lines) - 1
 	cur := b.cur
+	lines := make([]int, len(breaks), context.temp_allocator) // the whole text is replaced: breakpoints keep their numbers
+	for br, i in breaks do lines[i] = br.line
 	replace(b, {}, {last, len(b.lines[last])}, text)
+	for &br, i in breaks do if br.path == b.path do br.line = min(lines[i], len(b.lines) - 1)
 	b.cur = clamp_pos(b, cur)
 	b.anchor = b.cur
 	b.dirty = false
@@ -287,6 +290,7 @@ replace :: proc(b: ^Buffer, a, z: Pos, text: string, record := true, merge := fa
 		d.b = shift_pos(d.b, a, z, end)
 	}
 	if len(b.snip) > 0 do snippet_edit(b, a, z, end)
+	if len(breaks) > 0 do breaks_edit(b, a, z, end)
 	for &c, i in b.carets do if i != b.active_caret {
 		c[0] = shift_pos(c[0], a, z, end)
 		c[1] = shift_pos(c[1], a, z, end)

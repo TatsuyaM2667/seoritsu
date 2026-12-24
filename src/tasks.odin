@@ -114,7 +114,6 @@ task_from_zed :: proc(v: json.Value, vars: map[string]string) -> (t: Task, ok: b
 	return t, true
 }
 
-@(private = "file")
 task_name_ok :: proc(s: string) -> bool {
 	for i in 0 ..< len(s) do if c := s[i]; !is_word_byte(c) || c >= 0x80 do return false
 	return s != ""
@@ -279,13 +278,16 @@ task_run :: proc(t: Task) {
 		spawn_detached({"/bin/sh", "-c", t.line}, t.dir if t.dir != "" else project_root)
 		return
 	}
-	// a shell that waits at its prompt is used again
+	term_command(t.line, t.dir if t.dir != "" else project_root)
+}
+
+// Runs a line in the built-in terminal; a shell that waits at its prompt is used again.
+term_command :: proc(line, dir: string) {
 	started := !term.alive || !term_idle() // a new one starts in the project's folder
 	if term.alive && !term_idle() do term_new()
 	else do if !term.on do term_toggle()
 	if !term.alive do return
 	term.on, term.focus = true, true
-	dir := t.dir if t.dir != "" else project_root
-	cd := fmt.tprintf("cd %s && ", shell_quote(dir)) if (project_root if started else term_cwd()) != dir else ""
-	term_write(fmt.tprintf("\x15%s%s\r", cd, t.line)) // Ctrl+U: drops what was typed but not sent
+	cd := fmt.tprintf("cd %s && ", shell_quote(dir)) if (project_root if started else term_cwd()) != dir && dir != "" else ""
+	term_write(fmt.tprintf("\x15%s%s\r", cd, line)) // Ctrl+U: drops what was typed but not sent
 }

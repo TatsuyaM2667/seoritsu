@@ -79,6 +79,7 @@ app: struct {
 	text_focus:              bool, // this pane's caret is the live one (set per pane while drawing)
 	wrap:                    bool, // soft wrap (Zed's soft_wrap, Alt+Z)
 	sticky:                  bool, // headers of the enclosing blocks stay at the top
+	swatches:                bool, // colors under #ff8800 and rgb(…)
 	blame:                   bool, // who wrote the caret's line, behind it
 	minimap_drag:            bool,
 	session_dirty:           bool,
@@ -146,6 +147,7 @@ goto_location :: proc(path: string, line, col: int, utf16: bool) {
 
 finish_save :: proc(b: ^Buffer) {
 	delete_key(&app.saving, b)
+	ec_before_save(b)
 	saves_before(b)
 	if buffer_save(b) {
 		saves_after(b)
@@ -153,6 +155,7 @@ finish_save :: proc(b: ^Buffer) {
 		git_refresh(b)
 		git_status_refresh()
 		if strings.contains(b.path, "/snippets/") do snippets_forget()
+		if filepath.base(b.path) == ".editorconfig" do for x in all_bufs() do ec_apply(x)
 	} else {
 		toast(fmt.tprintf("保存できませんでした: %s", b.path))
 	}
@@ -400,7 +403,7 @@ layout_pane :: proc(r: Rect) {
 	app.editor = {r.x, top, r.w, r.y + r.h - top}
 	digits := 3
 	if b := cur_buf(); b != nil do digits = max(len(fmt.tprint(len(b.lines))), 3)
-	gw := f32(digits + 4) * app.cell_w // number, diagnostic dot, fold chevron
+	gw := f32(digits + 5) * app.cell_w // breakpoint or ▶, number, diagnostic dot, fold chevron
 	app.gutter = {app.editor.x, app.editor.y, gw, app.editor.h}
 	app.text = {app.editor.x + gw + math.round(6 * S), app.editor.y, app.editor.w - gw - math.round(6 * S) - minimap_w(), app.editor.h}
 }
@@ -622,6 +625,7 @@ on_mouse :: proc(ev: Ev) {
 		drag_motion(x, y)
 		if term.selecting do term.sel[1] = term_cell_at(x, y, true)
 		if app.minimap_drag && b != nil do minimap_click(b, y)
+		if v := cur_view(); v != nil && v.diff.selecting do diff_mouse(v, ev, x, y)
 		if app.selecting && b != nil {
 			b.cur = pos_at(b, x, y)
 			ensure_visible(b)
@@ -629,6 +633,7 @@ on_mouse :: proc(ev: Ev) {
 	case .Up:
 		drag_release()
 		app.selecting, term.selecting = false, false
+		if v := cur_view(); v != nil do diff_mouse(v, ev, x, y)
 		app.minimap_drag = false
 	case .Wheel:
 		if contains(app.activity, x, y) do return
@@ -637,7 +642,7 @@ on_mouse :: proc(ev: Ev) {
 		} else if term_on() && contains(term.rect, x, y) {
 			term_wheel(ev.wheel)
 		} else {
-			scroll_pane(pane_at(x), ev)
+			scroll_pane(pane_at(x, y), ev)
 		}
 	case .Down:
 		app.hover = ""
@@ -653,7 +658,7 @@ on_mouse :: proc(ev: Ev) {
 		}
 		if ev.button == 1 && activity_click(x, y) do return
 		if len(panes) > 0 && app.mode == .Edit && y > app.titlebar.h && y < app.status.y && !(app.panel_on && contains(app.panel, x, y)) && !(term_on() && contains(term.rect, x, y)) {
-			if i := pane_at(x); i != pane_i {
+			if i := pane_at(x, y); i != pane_i {
 				focus_pane(i)
 				layout_pane(pane_rect(i))
 				b = cur_buf()
@@ -739,6 +744,7 @@ on_mouse :: proc(ev: Ev) {
 			return
 		}
 		app.panel_focus = false
+		if v := cur_view(); v != nil && v.kind == .Diff && ev.button == 1 && contains(app.editor, x, y) do diff_mouse(v, ev, x, y)
 		if b == nil || !contains(app.editor, x, y) || ev.button != 1 do return
 		// fold chevron column at the right of the gutter
 		if contains(app.gutter, x, y) && x > app.gutter.x + app.gutter.w - 1.8 * app.cell_w {
@@ -746,6 +752,15 @@ on_mouse :: proc(ev: Ev) {
 			if c0 == 0 && (fold_at_line(b, l) >= 0 || foldable(b, l)) {
 				toggle_fold_line(b, l)
 				return
+			}
+		}
+		if run_hit(x, y) { // ▶, unless a breakpoint is shown there
+			if row := int(math.floor((y - app.text.y) / app.line_h + b.scroll_y)); row < row_count(b) {
+				l, _, _ := row_info(b, row)
+				if kind, _ := runnable(b, l); kind != .None && break_at(b.path, l) < 0 {
+					run_line(b, l)
+					return
+				}
 			}
 		}
 		if gutter_hit(x, y) && dbg_language(b) {
@@ -766,6 +781,7 @@ on_mouse :: proc(ev: Ev) {
 			return
 		}
 		clear(&b.extra)
+		vim_click()
 		if .Ctrl in ev.mods {
 			b.cur, b.anchor = p, p
 			lsp_definition(b, p)
@@ -973,7 +989,7 @@ draw_editor :: proc() {
 	last_line, _, _ := row_info(b, first + nrows)
 	ts_prepare(b, first_line, last_line + 1)
 	defer b.ts_lo, b.ts_hi = 0, 0 // ts_lines lives in the frame's temp memory
-	sa, sz := order(b.anchor, b.cur)
+	sa, sz := vim_range(b)
 	tabw := f32(b.tab_size) * app.cell_w
 	ghost, ghost_on := copilot_ghost(b)
 	ghost_on = ghost_on && app.text_focus && app.preedit == ""
@@ -1027,6 +1043,7 @@ draw_editor :: proc() {
 			num := fmt.tprint(l + 1)
 			nc := col("editor.active_line_number") if l == b.cur.line else col("editor.line_number")
 			text(app.gutter.x + app.gutter.w - 3 * app.cell_w - f32(text_width(num, app.fs, false)), by, num, app.fs, nc, false)
+			draw_runnable(b, l, y, by)
 			draw_break(b, l, y)
 			worst := 5
 			for d in b.diags do if d.a.line == l do worst = min(worst, d.severity)
@@ -1144,6 +1161,11 @@ draw_editor :: proc() {
 				text(tx + x + app.cell_w + 6 * S, by, "⋯", app.fs, col("text.muted"))
 			}
 		}
+		if app.swatches do for sw in swatches_in(s, short_colors(b.path)) {
+			if sw.z <= c0 || sw.a >= c1 do continue
+			x0, x1 := x_in_line(b, l, max(sw.a, c0)), x_in_line(b, l, min(sw.z, c1))
+			rrect({tx + x0, y + app.line_h - 5 * S, x1 - x0, 4 * S}, 2 * S, sw.color)
+		}
 		on_buttons := conflicted && (conflict_at(b, l) or_else Conflict{a = -1}).a == l // the line with the conflict's buttons
 		// diagnostics: squiggles and the first message inline
 		shown_msg := false
@@ -1177,7 +1199,18 @@ draw_editor :: proc() {
 			fill({cx, cy + app.line_h - 2 * S, w, max(S, 1)}, col("accent"))
 			cx += w
 		}
-		if app.text_focus do fill({cx, cy + 2 * S, max(2 * S, 2), app.line_h - 4 * S}, col("cursor"))
+		if app.text_focus && vim_normal() {
+			vc := vim_cursor(b)
+			vx := app.text.x - b.scroll_x + row_x(b, vc)
+			vy := y0 + f32(row_of(b, vc) - first) * app.line_h
+			vw := app.cell_w
+			if l := line_str(b, vc.line); vc.col < len(l) && l[vc.col] != '\t' {
+				r, _ := utf8.decode_rune(l[vc.col:])
+				vw = max(f32(get_glyph(r, app.fs).adv), app.cell_w / 2)
+			}
+			part: f32 = 0.5 if len(vim.keys) > 0 else 1 // lower while a command waits for more keys
+			fill({vx, vy + 2 * S + (app.line_h - 4 * S) * (1 - part), vw, (app.line_h - 4 * S) * part}, with_alpha(col("cursor"), 130))
+		} else if app.text_focus do fill({cx, cy + 2 * S, max(2 * S, 2), app.line_h - 4 * S}, col("cursor"))
 		for e in b.extra {
 			er := row_of(b, e[1])
 			if er < first || er >= first + nrows do continue
@@ -1186,7 +1219,7 @@ draw_editor :: proc() {
 		}
 		if ghost_on do draw_ghost_more(ghost, app.text.x - b.scroll_x, cy + app.line_h)
 		set_clip(app.text)
-		if app.text_focus && app.mode == .Edit do plat_text_input(true, {i32(cx / S), i32(cy / S), i32(2), i32(app.line_h / S)})
+		if app.text_focus && app.mode == .Edit && !vim_normal() do plat_text_input(true, {i32(cx / S), i32(cy / S), i32(2), i32(app.line_h / S)})
 	}
 	reset_clip()
 	draw_sticky(b)
@@ -1319,6 +1352,10 @@ draw_status :: proc() {
 		rx -= 10 * S
 		lc := fmt.tprintf("Ln %d, Col %d", b.cur.line + 1, utf8.rune_count(b.lines[b.cur.line][:b.cur.col]) + 1)
 		rx -= status_button(rx, 0, lc, {}, proc() {if b := cur_buf(); b != nil do start_input(b, .Line)}, right = true)
+		if vl := vim_label(); vl != "" {
+			rx -= f32(text_width(vl, sz, true)) + 10 * S
+			text(rx, bl, vl, sz, col("text.accent"))
+		}
 	}
 	set_clip({0, r.y, max(rx - 8 * S, 0), r.h}) // a narrow window: the left part gives way
 	x := 6 * S
@@ -1428,7 +1465,9 @@ draw_hover :: proc() {
 frame :: proc() {
 	clear_canvas({}) // fully transparent: each region paints its own translucent color
 	layout()
+	if vim_normal() && app.mode == .Edit && !term.focus do plat_text_input(false, {}) // letters are commands: no IME
 	clear(&status_buttons) // re-registered by whatever draws them this frame
+	vim_sync(cur_buf())
 	draw_panes()
 	term_draw()
 	draw_titlebar()
@@ -1606,6 +1645,7 @@ main :: proc() {
 	// quitting: Zed-style autosave, otherwise keep unsaved work next to the file
 	if dump == "" do for b in all_bufs() do if b.dirty {
 		if zed.autosave && os.exists(b.path) {
+			ec_before_save(b)
 			saves_before(b)
 			if buffer_save(b) do saves_after(b)
 		}

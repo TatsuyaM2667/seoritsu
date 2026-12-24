@@ -27,9 +27,11 @@ SETTINGS := [?]Setting {
 	{name = "soft_wrap", label = "長い行を折り返す", hint = "Alt+Z でも切り替え", on = &app.wrap},
 	{name = "minimap", label = "ミニマップ", hint = "右端にファイル全体の縮図", on = &app.minimap},
 	{name = "sticky_scroll", label = "今いるブロックの見出しを上に固定", hint = "関数やクラスの始まりの行を見失わない", on = &app.sticky},
+	{name = "color_swatches", label = "色コードに色の見本を付ける", hint = "#ff8800 や rgb(…) の下に線で表示", on = &app.swatches},
 	{name = "inline_diagnostics", label = "エラーを行の横に表示", on = &zed.inline_diag},
 	{name = "inlay_hints", label = "型や引数名のヒント", hint = "言語サーバーが対応しているとき", on = &zed.inlay_hints},
 	{section = "編集", name = "autosave", label = "自動保存", hint = "ウィンドウを離れたときと終了時", on = &zed.autosave},
+	{name = "vim_mode", label = "vim モード", hint = "キーボードだけで編集。i で入力、Esc で戻る", on = &vim.on},
 	{label = "保存時に自動整形", value = proc() -> string {return "オン" if format_enabled() else "オフ"}, run = format_toggle},
 	{label = "GitHub Copilot", hint = "灰色の文字で続きを提案", value = proc() -> string {return "オン" if copilot_on() else "オフ"}, run = proc() {if copilot_on() do copilot_disable(); else do copilot_login()}},
 	{section = "git", name = "inline_blame", label = "今の行を誰がいつ変えたかを行末に表示", on = &app.blame},
@@ -46,7 +48,7 @@ settings_path :: proc() -> string {return pj(state_dir(), "settings")}
 settings_defaults :: proc() {
 	zed.font_size, zed.ui_font_size = 15, 14
 	zed.autosave, zed.inline_diag, zed.inlay_hints = false, true, false
-	app.wrap, app.minimap, app.sticky, app.blame = false, false, true, true
+	app.wrap, app.minimap, app.sticky, app.blame, app.swatches, vim.on = false, false, true, true, true, false
 	s := zed.settings
 	if f, ok := obj(s, "buffer_font_size").(json.Float); ok do zed.font_size = i32(f)
 	if f, ok := obj(s, "ui_font_size").(json.Float); ok do zed.ui_font_size = i32(f)
@@ -55,6 +57,7 @@ settings_defaults :: proc() {
 	if b, ok := obj(obj(s, "inlay_hints"), "enabled").(json.Boolean); ok do zed.inlay_hints = b
 	if b, ok := obj(obj(s, "sticky_scroll"), "enabled").(json.Boolean); ok do app.sticky = b
 	if b, ok := obj(obj(obj(s, "git"), "inline_blame"), "enabled").(json.Boolean); ok do app.blame = b
+	if b, ok := obj(s, "vim_mode").(json.Boolean); ok do vim.on = b
 	switch str(obj(s, "soft_wrap")) {
 	case "editor_width", "bounded", "preferred_line_length": app.wrap = true
 	}
@@ -88,6 +91,14 @@ settings_set :: proc(s: Setting) {
 	for o in SETTINGS do if v, ok := own[o.name]; ok && o.name != "" do fmt.sbprintf(&sb, "%s=%s\n", o.name, v)
 	pref_set("settings", strings.to_string(sb))
 	settings_applied()
+}
+
+setting_toggle :: proc(name: string) {
+	for s in SETTINGS do if s.name == name && s.on != nil {
+		s.on^ = !s.on^
+		settings_set(s)
+		toast(fmt.tprintf("%s: %s", s.label, "オン" if s.on^ else "オフ"))
+	}
 }
 
 @(private = "file")

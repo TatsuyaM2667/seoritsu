@@ -43,9 +43,12 @@ COMMANDS := [?]Cmd {
 	{"保存", 's', {.Ctrl}, proc(b: ^Buffer) {save(b)}, true},
 	{"すべて保存", 's', {.Ctrl, .Alt}, proc(b: ^Buffer) {for x in all_bufs() do if x.dirty do save(x)}, false},
 	{"右に分割", '\\', {.Ctrl}, proc(b: ^Buffer) {split_right()}, false},
+	{"下に分割", '|', {.Ctrl, .Shift}, proc(b: ^Buffer) {split_down()}, false},
 	{"ペインを閉じる", 0, {}, proc(b: ^Buffer) {close_pane()}, false},
-	{"右のペインへ", K_RIGHT, {.Ctrl, .Alt}, proc(b: ^Buffer) {focus_pane(pane_i + 1)}, false},
-	{"左のペインへ", K_LEFT, {.Ctrl, .Alt}, proc(b: ^Buffer) {focus_pane(pane_i - 1)}, false},
+	{"右のペインへ", K_RIGHT, {.Ctrl, .Alt}, proc(b: ^Buffer) {focus_dir(1, 0)}, false},
+	{"左のペインへ", K_LEFT, {.Ctrl, .Alt}, proc(b: ^Buffer) {focus_dir(-1, 0)}, false},
+	{"上のペインへ", K_UP, {.Ctrl, .Alt, .Shift}, proc(b: ^Buffer) {focus_dir(0, -1)}, false},
+	{"下のペインへ", K_DOWN, {.Ctrl, .Alt, .Shift}, proc(b: ^Buffer) {focus_dir(0, 1)}, false},
 	{"タブを閉じる", 'w', {.Ctrl}, proc(b: ^Buffer) {close_tab(app.active)}, false},
 	{"次のタブ", K_TAB, {.Ctrl}, proc(b: ^Buffer) {cycle_tab(1)}, false},
 	{"前のタブ", K_ISO_LEFT_TAB, {.Ctrl, .Shift}, proc(b: ^Buffer) {cycle_tab(-1)}, false},
@@ -97,6 +100,7 @@ COMMANDS := [?]Cmd {
 	{"git: 退避した変更を戻す", 0, {}, proc(b: ^Buffer) {git_stash_pop()}, false},
 	{"実行 (前と同じもの)", K_F5, {}, proc(b: ^Buffer) {if dbg.on do dbg_continue(); else do task_again()}, false},
 	{"実行するものを選ぶ", K_F5, {.Shift}, proc(b: ^Buffer) {if dbg.on do dbg_stop(); else do task_picker()}, false},
+	{"カーソルの所のテストを実行", K_F5, {.Ctrl}, proc(b: ^Buffer) {run_here(b)}, true},
 	{"デバッグ: 開始 / 続ける", K_F4, {}, proc(b: ^Buffer) {dbg_start()}, false},
 	{"デバッグ: 次の行へ", K_F10, {}, proc(b: ^Buffer) {dbg_over()}, false},
 	{"デバッグ: 関数の中へ", K_F11, {}, proc(b: ^Buffer) {dbg_into()}, false},
@@ -148,6 +152,7 @@ COMMANDS := [?]Cmd {
 	{"コピー", 'c', {.Ctrl}, proc(b: ^Buffer) {copy_sel(b, false)}, true},
 	{"切り取り", 'x', {.Ctrl}, proc(b: ^Buffer) {copy_sel(b, true)}, true},
 	{"貼り付け", 'v', {.Ctrl}, proc(b: ^Buffer) {paste(b)}, true},
+	{"vim モードの切替", 0, {}, proc(b: ^Buffer) {setting_toggle("vim_mode")}, false},
 	{"行コメントの切替", '/', {.Ctrl}, proc(b: ^Buffer) {each_caret(b, toggle_comment)}, true},
 	{"行を削除", 'k', {.Ctrl, .Shift}, proc(b: ^Buffer) {each_caret(b, delete_line)}, true},
 	{"行を複製", 'd', {.Ctrl, .Shift}, proc(b: ^Buffer) {each_caret(b, duplicate_line)}, true},
@@ -265,6 +270,7 @@ on_key :: proc(ev: Ev) {
 		if ev.key == K_ESCAPE do device_close()
 		return
 	}
+	if app.mode == .Edit && !(app.panel_focus && app.panel_on) && vim_key(b, ev) do return
 	// Tab takes Copilot's gray text, Enter the completion list's entry
 	if ev.key == K_TAB && ev.mods == {} && app.mode == .Edit && !app.panel_focus && copilot_accept(b) do return
 	// popups that eat keys first
@@ -480,6 +486,7 @@ trim_trailing :: proc(b: ^Buffer) {
 // Input bars: find, replace, go to line, rename
 
 start_input :: proc(b: ^Buffer, m: Mode) {
+	vim.searching = false
 	app.mode = m
 	app.field = 0
 	clear(&app.input)
@@ -504,6 +511,8 @@ mode_key :: proc(ev: Ev, b: ^Buffer) {
 	switch ev.key {
 	case K_ESCAPE:
 		app.mode = .Edit
+		if vim.searching && b != nil do go(b, app.find_origin, false) // vim: back to where "/" was typed
+		vim.searching = false
 		return
 	case K_BACKSPACE:
 		if len(f) > 0 {
@@ -558,7 +567,7 @@ on_text :: proc(t: string) {
 		input_changed(cur_buf())
 		return
 	}
-	if b := cur_buf(); b != nil {
+	if b := cur_buf(); b != nil && !vim_normal() {
 		ktext = t
 		each_caret(b, proc(b: ^Buffer) {insert_text(b, ktext)})
 	}
@@ -571,6 +580,7 @@ submit_input :: proc(b: ^Buffer, mods: Mods) {
 		if app.pick_kind == .Search && .Ctrl in mods do project_replace_prompt(q)
 		else do picker_choose(app.sel_idx)
 	case .Find:
+		if vim_search_done(b) do return
 		if b != nil do find_next(b, .Shift in mods)
 	case .Replace:
 		if b == nil do return

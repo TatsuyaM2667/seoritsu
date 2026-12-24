@@ -258,7 +258,7 @@ copilot_notice :: proc(params: json.Value) {
 
 // What is left to insert at the caret; the suggestion stays while the user types the same text.
 copilot_ghost :: proc(b: ^Buffer) -> (rest: string, ok: bool) {
-	if b == nil || copilot.sug_buf != b || copilot.text == "" || len(b.extra) > 0 || has_sel(b) || app.mode != .Edit do return
+	if b == nil || copilot.sug_buf != b || copilot.text == "" || len(b.extra) > 0 || has_sel(b) || app.mode != .Edit || vim_normal() do return
 	a, p := copilot.a, b.cur
 	if p.line != a.line || p.col < a.col do return
 	line := line_str(b, p.line)

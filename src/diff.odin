@@ -7,6 +7,7 @@ import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strconv"
+import "core:math"
 import "core:strings"
 
 Diff_Hunk :: struct {
@@ -29,6 +30,13 @@ Diff :: struct {
 	full:             bool, // unchanged parts, too
 	whole:            bool, // one side has no such file
 	note:             string,
+	sel:              [2]Diff_At, // selected text, from where the mouse went down
+	sel_old:          bool, // two columns: on the left side
+	selecting:        bool,
+}
+
+Diff_At :: struct {
+	row, col: int,
 }
 
 DIFF_CONTEXT :: 4
@@ -187,6 +195,7 @@ diff_load :: proc(d: ^Diff) {
 
 // Pairs up the lines of both sides.
 diff_rows :: proc(d: ^Diff) {
+	d.sel, d.selecting = {}, false
 	clear(&d.rows)
 	if d.old == nil do return
 	same :: proc(d: ^Diff, l, r: ^int, n: int, first, last: bool) {
@@ -296,6 +305,75 @@ diff_stage_hunk :: proc() {
 	git_status_refresh()
 }
 
+// Bytes a..z of this row are selected.
+@(private = "file")
+diff_selected :: proc(d: ^Diff, row: int, old: bool, n: int) -> (a, z: int, on: bool) {
+	lo, hi := d.sel[0], d.sel[1]
+	if hi.row < lo.row || (hi.row == lo.row && hi.col < lo.col) do lo, hi = hi, lo
+	if lo == hi || row < lo.row || row > hi.row || (d.split && old != d.sel_old) do return
+	return min(lo.col, n) if row == lo.row else 0, min(hi.col, n) if row == hi.row else n, true
+}
+
+// The text of a row: of the chosen side with two columns, else what is shown.
+@(private = "file")
+diff_row_text :: proc(d: ^Diff, i: int) -> (b: ^Buffer, l: int) {
+	row := d.rows[i]
+	old := d.sel_old if d.split else row.r < 0
+	return d.old if old else d.new, row.l if old else row.r
+}
+
+@(private = "file")
+diff_num_w :: proc(d: ^Diff) -> f32 {return f32(len(fmt.tprint(max(len(d.old.lines), len(d.new.lines)))) + 2) * app.cell_w}
+
+@(private = "file")
+diff_at :: proc(v: ^Tab_View, x, y: f32) -> Diff_At {
+	d, r := &v.diff, app.editor
+	i := clamp(int(math.floor((y - r.y + v.scroll) / app.line_h)), 0, len(d.rows) - 1)
+	b, l := diff_row_text(d, i)
+	if l < 0 || d.rows[i].gap > 0 do return {i, 0}
+	left := r.x + (r.w / 2 if d.split && !d.sel_old else 0) + diff_num_w(d) + 6 * app.S - v.scroll_x
+	return {i, col_at_x(b, l, x - left)}
+}
+
+diff_mouse :: proc(v: ^Tab_View, ev: Ev, x, y: f32) {
+	d := &v.diff
+	if len(d.rows) == 0 do return
+	#partial switch ev.kind {
+	case .Down:
+		d.sel_old = d.split && x < app.editor.x + app.editor.w / 2
+		at := diff_at(v, x, y)
+		d.sel, d.selecting = {at, at}, true
+		if ev.clicks < 2 do return
+		b, l := diff_row_text(d, at.row)
+		if l < 0 do return
+		a, z := word_at(b, {l, at.col})
+		d.sel, d.selecting = {{at.row, a.col}, {at.row, z.col}}, false
+		if ev.clicks > 2 do d.sel = {{at.row, 0}, {at.row, len(b.lines[l])}}
+	case .Motion: if d.selecting do d.sel[1] = diff_at(v, x, y)
+	case .Up: d.selecting = false
+	}
+}
+
+// The selected lines; unchanged ones that are folded away are copied, too.
+diff_copy_text :: proc(d: ^Diff) -> string {
+	lo, hi := d.sel[0], d.sel[1]
+	if hi.row < lo.row || (hi.row == lo.row && hi.col < lo.col) do lo, hi = hi, lo
+	if lo == hi || hi.row >= len(d.rows) do return ""
+	parts := make([dynamic]string, context.temp_allocator)
+	for i in lo.row ..= hi.row {
+		b, l := diff_row_text(d, i)
+		if l < 0 do continue // nothing on this side
+		if gap := d.rows[i].gap; gap > 0 {
+			for k in l ..< l + gap do append(&parts, line_str(b, k))
+			continue
+		}
+		s := line_str(b, l)
+		a, z := min(lo.col, len(s)) if i == lo.row else 0, min(hi.col, len(s)) if i == hi.row else len(s)
+		append(&parts, s[a:z])
+	}
+	return strings.join(parts[:], "\n", context.temp_allocator)
+}
+
 draw_diff :: proc(v: ^Tab_View, r: Rect) {
 	S := app.S
 	d := &v.diff
@@ -310,8 +388,7 @@ draw_diff :: proc(v: ^Tab_View, r: Rect) {
 	}
 	lh := app.line_h
 	v.height = f32(len(d.rows)) * lh + 40 * S
-	digits := f32(len(fmt.tprint(max(len(d.old.lines), len(d.new.lines))))) + 2
-	num_w := digits * app.cell_w
+	num_w := diff_num_w(d)
 	add, del := with_alpha(col("created"), 38), with_alpha(col("deleted"), 38)
 	add2, del2 := with_alpha(col("created"), 80), with_alpha(col("deleted"), 80)
 	stage := diff_stageable(d)
@@ -338,7 +415,7 @@ draw_diff :: proc(v: ^Tab_View, r: Rect) {
 		}
 		from, l_to, r_to := 0, 0, 0
 		if row.hunk >= 0 && pl >= 0 && pr >= 0 do from, l_to, r_to = diff_words(line_str(d.old, pl), line_str(d.new, pr))
-		side :: proc(b: ^Buffer, l: int, area: Rect, num_w, scroll_x, by: f32, bg, strong: Color, changed: bool, from, to: int) {
+		side :: proc(d: ^Diff, row: int, old: bool, b: ^Buffer, l: int, area: Rect, num_w, scroll_x, by: f32, bg, strong: Color, changed: bool, from, to: int) {
 			S := app.S
 			set_clip(area)
 			if changed do fill(area, bg)
@@ -352,6 +429,11 @@ draw_diff :: proc(v: ^Tab_View, r: Rect) {
 				x0, x1 := code_x(b, s, from), code_x(b, s, to)
 				fill({x + x0, area.y, x1 - x0, area.h}, strong)
 			}
+			if a, z, on := diff_selected(d, row, old, len(b.lines[l])); on {
+				s := line_str(b, l)
+				x0 := code_x(b, s, a)
+				fill({x + x0, area.y, max(code_x(b, s, z) - x0, app.cell_w / 2), area.h}, col("selection"))
+			}
 			draw_code_line(b, l, x, by)
 		}
 		clipped :: proc(a, r: Rect) -> Rect { // rows at the edges are cut
@@ -361,9 +443,9 @@ draw_diff :: proc(v: ^Tab_View, r: Rect) {
 		changed := row.hunk >= 0
 		if d.split {
 			la, ra := clipped({r.x, y, half, lh}, r), clipped({r.x + half, y, half, lh}, r)
-			if row.l >= 0 do side(d.old, row.l, la, num_w, v.scroll_x, by, del, del2, changed, from, l_to)
+			if row.l >= 0 do side(d, i, true, d.old, row.l, la, num_w, v.scroll_x, by, del, del2, changed, from, l_to)
 			else do fill(la, col("element.hover"))
-			if row.r >= 0 do side(d.new, row.r, ra, num_w, v.scroll_x, by, add, add2, changed, from, r_to)
+			if row.r >= 0 do side(d, i, false, d.new, row.r, ra, num_w, v.scroll_x, by, add, add2, changed, from, r_to)
 			else {
 				set_clip(r)
 				fill(ra, col("element.hover"))
@@ -372,8 +454,8 @@ draw_diff :: proc(v: ^Tab_View, r: Rect) {
 			fill({r.x + half, la.y, max(S, 1), la.h}, col("border"))
 		} else {
 			a := clipped({r.x, y, r.w, lh}, r)
-			if row.r < 0 do side(d.old, row.l, a, num_w, v.scroll_x, by, del, del2, changed, from, l_to)
-			else do side(d.new, row.r, a, num_w, v.scroll_x, by, add, add2, changed, from, r_to)
+			if row.r < 0 do side(d, i, true, d.old, row.l, a, num_w, v.scroll_x, by, del, del2, changed, from, l_to)
+			else do side(d, i, false, d.new, row.r, a, num_w, v.scroll_x, by, add, add2, changed, from, r_to)
 		}
 		if stage && changed && (i == 0 || d.rows[i - 1].hunk != row.hunk) {
 			set_clip(r)

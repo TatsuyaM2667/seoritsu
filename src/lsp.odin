@@ -378,9 +378,8 @@ lsp_format :: proc(b: ^Buffer) -> bool {
 	s := lsp_for(b)
 	if s == nil || !s.ready || !s.can_format do return false
 	lsp_sync(b)
-	tabs := b.lang != nil && b.lang.hard_tabs
 	request(s, .Format, b, "textDocument/formatting", fmt.tprintf(`{{"textDocument":%s,"options":{{"tabSize":%d,"insertSpaces":%v}}}}`,
-		doc(b), b.lang.tab_size if b.lang != nil else 4, !tabs))
+		doc(b), b.tab_size, !b.hard_tabs))
 	return true
 }
 

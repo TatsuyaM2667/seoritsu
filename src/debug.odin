@@ -850,6 +850,7 @@ draw_break :: proc(b: ^Buffer, l: int, y: f32) {
 		if breaks[i].cond != "" do rrect(at, 2 * S, c)
 		else do rrect(at, d / 2, c)
 	} else if app.my >= y && app.my < y + app.line_h && gutter_hit(app.mx, app.my) && dbg_language(b) {
+		if kind, _ := runnable(b, l); kind != .None && run_hit(app.mx, app.my) do return // ▶ is there
 		rrect(at, d / 2, with_alpha(col("error"), 90))
 	}
 	if dbg_line(b) == l do draw_glyph_c(app.gutter.x + 7 * S, y + app.line_h * 0.7, 0xf0da, app.fs, col("warning"))

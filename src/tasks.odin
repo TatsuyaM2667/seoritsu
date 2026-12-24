@@ -134,7 +134,6 @@ zed_tasks :: proc(path: string, out: ^[dynamic]Task) {
 }
 
 // How to run one file, by its ending.
-@(private = "file")
 file_task :: proc(path: string) -> string {
 	f := shell_quote(filepath.base(path))
 	if strings.has_prefix(f, "-") do f = fmt.tprintf("./%s", f) // not an option

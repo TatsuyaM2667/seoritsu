@@ -99,6 +99,17 @@ view_wheel :: proc(v: ^Tab_View, ev: Ev) {
 
 // Keys a view uses itself; everything else goes on to the commands.
 view_key :: proc(v: ^Tab_View, ev: Ev) -> bool {
+	if v.kind == .Diff && ev.mods == {.Ctrl} && len(v.diff.rows) > 0 {
+		d := &v.diff
+		switch ev.key {
+		case 'c':
+			if t := diff_copy_text(d); t != "" do plat_set_clipboard_text(t)
+			return true
+		case 'a':
+			d.sel = {{0, 0}, {len(d.rows) - 1, max(int)}}
+			return true
+		}
+	}
 	if .Ctrl in ev.mods || .Alt in ev.mods do return false
 	page := app.editor.h - app.line_h
 	switch ev.key {

@@ -47,6 +47,7 @@ Buffer :: struct {
 	dirty:           bool,
 	hard_tabs:       bool,
 	tab_size:        int,
+	trim, final_nl:  bool, // .editorconfig: what to do before saving
 	bstate:          [dynamic]bool, // "inside a block comment" at the start of each line
 	// language server state
 	version:         int,
@@ -137,6 +138,7 @@ buffer_load :: proc(path: string) -> (b: ^Buffer, ok: bool) {
 			break
 		}
 	}
+	ec_apply(b)
 	b.want_x = -1
 	return b, true
 }

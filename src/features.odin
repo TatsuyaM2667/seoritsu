@@ -130,7 +130,7 @@ bracket_pair :: proc(b: ^Buffer) -> (a, z: Pos, ok: bool) {
 	return
 }
 
-@(private = "file")
+// The bracket `other` that belongs to `self` at from; dir: where to look.
 scan_bracket :: proc(b: ^Buffer, from: Pos, self, other: u8, dir: int) -> (Pos, bool) {
 	depth := 0
 	l, c := from.line, from.col

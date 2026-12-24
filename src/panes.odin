@@ -90,12 +90,12 @@ close_pane :: proc() {
 	close_pane_if_empty()
 }
 
-// Every open buffer, each once (all panes).
+// Every open file, each once (all panes).
 all_bufs :: proc() -> []^Buffer {
 	out := make([dynamic]^Buffer, context.temp_allocator)
-	append(&out, ..app.bufs[:])
+	for b in app.bufs do if b.view == nil do append(&out, b)
 	for p, i in panes do if i != pane_i {
-		for b in p.bufs do if !slice.contains(out[:], b) do append(&out, b)
+		for b in p.bufs do if b.view == nil && !slice.contains(out[:], b) do append(&out, b)
 	}
 	return out[:]
 }

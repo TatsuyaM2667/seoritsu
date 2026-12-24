@@ -131,6 +131,15 @@ term_poll_all :: proc() -> bool {
 	return changed
 }
 
+// The shell itself has the terminal: it waits at its prompt.
+term_idle :: proc() -> bool {return term.alive && posix.tcgetpgrp(term.fd) == term.pid}
+
+term_cwd :: proc() -> string {
+	if !term.alive do return ""
+	p, _ := os.read_link(fmt.tprintf("/proc/%d/cwd", term.pid), context.temp_allocator)
+	return p
+}
+
 term_close_all :: proc() {
 	for term.alive do term_exited()
 }
@@ -865,12 +874,12 @@ term_draw :: proc() {
 	pr.w = 24 * S
 	if contains(pr, app.mx, app.my) do rrect(pr, 4 * S, col("element.hover"))
 	text(pr.x + 8 * S, bl, "+", app.ui - i32(S), col("text.muted"))
-	append(&status_buttons, Ui_Button{pr, term_new})
+	append(&status_buttons, Ui_Button{pr, term_new, 0})
 	cx := r.x + r.w - 34 * S
 	cr := Rect{cx, r.y + 4 * S, 26 * S, hr.h - 8 * S}
 	if contains(cr, app.mx, app.my) do rrect(cr, 4 * S, col("element.hover"))
 	draw_glyph_c(cx + 8 * S, bl, 0xf00d, app.ui - 2 * i32(S), col("text.muted"))
-	append(&status_buttons, Ui_Button{cr, proc() {term.on, term.focus = false, false}})
+	append(&status_buttons, Ui_Button{cr, proc() {term.on, term.focus = false, false}, 0})
 
 	set_clip(term.body)
 	asc, desc := font_metrics(app.fs)

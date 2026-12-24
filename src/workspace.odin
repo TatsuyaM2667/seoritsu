@@ -9,6 +9,7 @@ import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 import "core:time"
+import "core:unicode/utf8"
 
 git_branch: string // "" = not a repository, "HEAD" = detached
 git_root: string
@@ -19,9 +20,10 @@ git_status: map[string]u8 // abs path -> 'M' modified, 'A' added/untracked, 'D' 
 
 git_status_refresh :: proc() {
 	if project_root == "" do return
+	defer views_refresh()
 	for k in git_status do delete(k)
 	clear(&git_status)
-	for c in git_changes do delete(c.path)
+	for c in git_changes {delete(c.path); delete(c.old)}
 	clear(&git_changes)
 	delete(git_branch)
 	delete(git_root)
@@ -48,13 +50,17 @@ git_status_refresh :: proc() {
 		if len(l) < 4 do continue
 		xy := l[:2]
 		p := l[3:]
-		if xy[0] == 'R' || xy[0] == 'C' do i += 1 // the old name follows
+		old := ""
+		if (xy[0] == 'R' || xy[0] == 'C') && i + 1 < len(entries) { // the old name follows
+			i += 1
+			old = pj(root, entries[i], allocator = context.allocator)
+		}
 		kind: u8 = 'M'
 		if xy == "??" || strings.contains_rune(xy, 'A') do kind = 'A'
 		else if strings.contains_rune(xy, 'D') do kind = 'D'
 		abs := pj(root, p)
 		git_status[strings.clone(abs)] = kind
-		append(&git_changes, Git_Change{strings.clone(abs), xy[0], xy[1]})
+		append(&git_changes, Git_Change{strings.clone(abs), xy[0], xy[1], old})
 		// mark parent folders up to the project root
 		for d := filepath.dir(abs); len(d) > len(project_root) && strings.has_prefix(d, project_root); d = filepath.dir(d) {
 			if d not_in git_status do git_status[strings.clone(d)] = 'M'
@@ -244,7 +250,7 @@ draw_start :: proc() {
 		sz := app.ui - i32(S)
 		hw := f32(text_width(hint, sz, true))
 		text(br.x + br.w - hw - 14 * S, baseline(br, sz), hint, sz, col("text.muted"))
-		append(&status_buttons, Ui_Button{br, run})
+		append(&status_buttons, Ui_Button{br, run, 0})
 	}
 	by, end := y + 124 * S, y + h - 40 * S
 	button(by, S, x, w, end, 0xf07b, "フォルダを開く", "Ctrl+O", proc() {open_folder_prompt()})
@@ -287,12 +293,24 @@ draw_titlebar :: proc() {
 			tx += 20 * S
 		}
 		text(tx, bl, label, app.ui, c)
-		append(&status_buttons, Ui_Button{br, run})
+		append(&status_buttons, Ui_Button{br, run, 0})
 		return w
 	}
 	root_label := "Seoritsu" if project_root == "" else filepath.base(project_root)
 	x += title_button(x, 0, root_label, col("text"), recent_picker) + 4 * S
 	if git_branch != "" do title_button(x, 0xe725, git_branch, col("text.muted"), branch_picker)
+	if project_root != "" || cur_buf() != nil {
+		last := task_last()
+		b := cur_buf()
+		if last == "*file*" do last = fmt.tprintf("%s を実行", filepath.base(b.path)) if b != nil else ""
+		label := last if last != "" && utf8.rune_count(last) < 30 else "実行"
+		w := f32(text_width(label, app.ui, true)) + 32 * S
+		rx := r.w - 48 * S - 26 * S - w
+		if rx > r.w / 2 {
+			title_button(rx, 0xf04b, label, col("text.muted"), task_again)
+			title_button(rx + w, 0xf078, "", col("text.muted"), task_picker)
+		}
+	}
 	// window close (no server-side decorations on tiling compositors)
 	cx := r.w - 40 * S
 	if contains({cx, 0, 40 * S, r.h}, app.mx, app.my) do fill({cx, 0, 40 * S, r.h}, hex(0xf85149, 0x80))
@@ -304,6 +322,10 @@ draw_breadcrumbs :: proc() {
 	S := app.S
 	r := app.crumbs
 	fill(r, col("toolbar.background"))
+	if v := cur_view(); v != nil {
+		draw_view_bar(v)
+		return
+	}
 	b := cur_buf()
 	if b == nil do return
 	set_clip(r)

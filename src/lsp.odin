@@ -12,7 +12,7 @@ import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 
-Req_Kind :: enum {Initialize, Tokens, Completion, Hover, Definition, Format, Rename, References, Code_Action, Execute, Signature, Inlay, Symbols, Outline, Copilot_Status, Copilot_Sign_In, Copilot_Suggest}
+Req_Kind :: enum {Initialize, Tokens, Completion, Hover, Definition, Format, Rename, References, Code_Action, Execute, Signature, Inlay, Symbols, Outline, Copilot_Status, Copilot_Sign_In, Copilot_Suggest, Workspace_Symbols, Resolve}
 Req :: struct {
 	kind:    Req_Kind,
 	buf:     ^Buffer,
@@ -31,6 +31,8 @@ Server :: struct {
 	legend:        [dynamic]Style,
 	legend_ok:     [dynamic]bool,
 	can_format:    bool,
+	can_symbols:   bool, // project-wide symbol search
+	can_resolve:   bool, // code actions come without their edit, which is asked for when one is chosen
 	can_tokens:    bool,
 	can_inlay:     bool,
 	incremental:   bool, // textDocumentSync.change == 2
@@ -46,6 +48,7 @@ project_root: string
 
 Completion_Item :: struct {
 	label, detail, insert, filter, sort: string,
+	snippet:                             bool, // insert has $1 … places
 	has_range:                           bool,
 	a, z:                                Pos,
 }
@@ -130,13 +133,13 @@ spawn_server :: proc(name: string, cmd: Server_Cmd) -> ^Server {
 	request(s, .Initialize, nil, "initialize", fmt.tprintf(`{{"processId":%d,"rootUri":%s,"rootPath":%s,
 "workspaceFolders":[{{"uri":%s,"name":%s}}],"initializationOptions":%s,
 "capabilities":{{"general":{{"positionEncodings":["utf-8","utf-16"]}},
-"workspace":{{"configuration":true,"workspaceFolders":true,"applyEdit":true,"workspaceEdit":{{"documentChanges":true}}}},
+"workspace":{{"configuration":true,"workspaceFolders":true,"applyEdit":true,"workspaceEdit":{{"documentChanges":true}},"symbol":{{}}}},
 "window":{{"workDoneProgress":true}},
 "textDocument":{{"synchronization":{{"didSave":true}},
-"completion":{{"completionItem":{{"snippetSupport":false}}}},
+"completion":{{"completionItem":{{"snippetSupport":true}}}},
 "hover":{{"contentFormat":["markdown","plaintext"]}},
 "definition":{{}},"formatting":{{}},"publishDiagnostics":{{}},"rename":{{}},"references":{{}},
-"codeAction":{{"codeActionLiteralSupport":{{"codeActionKind":{{"valueSet":["","quickfix","refactor","refactor.extract","refactor.inline","refactor.rewrite","source","source.organizeImports"]}}}}}},
+"codeAction":{{"dataSupport":true,"resolveSupport":{{"properties":["edit"]}},"codeActionLiteralSupport":{{"codeActionKind":{{"valueSet":["","quickfix","refactor","refactor.extract","refactor.inline","refactor.rewrite","source","source.organizeImports"]}}}}}},
 "signatureHelp":{{"signatureInformation":{{"parameterInformation":{{"labelOffsetSupport":true}}}}}},
 "inlayHint":{{}},"documentSymbol":{{"hierarchicalDocumentSymbolSupport":true}},
 "semanticTokens":{{"requests":{{"full":true}},"formats":["relative"],
@@ -404,6 +407,21 @@ lsp_symbols :: proc(b: ^Buffer) -> bool {
 	return true
 }
 
+// The typed name in the whole project, answered by the open file's server (or the first one that can).
+lsp_workspace_symbols :: proc(query: string) {
+	s := lsp_for(cur_buf()) if cur_buf() != nil else nil
+	if s == nil || !s.ready || !s.can_symbols {
+		s = nil
+		for _, o in servers do if o != nil && !o.dead && o.ready && o.can_symbols do s = o
+	}
+	if s == nil {
+		app.mode = .Edit
+		toast("プロジェクト内のシンボルを探せる言語サーバーが動いていません")
+		return
+	}
+	request(s, .Workspace_Symbols, nil, "workspace/symbol", fmt.tprintf(`{{"query":%s}}`, q(query)))
+}
+
 lsp_signature :: proc(b: ^Buffer) {
 	s := lsp_for(b)
 	if s == nil || !s.ready do return
@@ -430,11 +448,15 @@ lsp_code_actions :: proc(b: ^Buffer) -> bool {
 }
 
 // Runs a code action the picker returned (raw JSON of a CodeAction or Command).
-lsp_run_action :: proc(s: ^Server, raw: string) {
+lsp_run_action :: proc(s: ^Server, raw: string, resolved := false) {
 	v, err := json.parse(transmute([]u8)raw, parse_integers = true)
 	if err != .None do return
 	defer json.destroy_value(v)
 	if e := obj(v, "edit"); e != nil do apply_workspace_edit(s, e)
+	else if s.can_resolve && !resolved && str(obj(v, "title")) != "" && str(obj(v, "command")) == "" {
+		request(s, .Resolve, nil, "codeAction/resolve", raw)
+		return
+	}
 	cmd := obj(v, "command")
 	if _, is_str := cmd.(json.String); is_str do cmd = v // a bare Command
 	if cmd != nil && str(obj(cmd, "command")) != "" {
@@ -563,7 +585,6 @@ next_message :: proc(s: ^Server) -> (string, bool) {
 	return body, true
 }
 
-@(private = "file")
 handle :: proc(s: ^Server, v: json.Value) {
 	method := str(obj(v, "method"))
 	id := obj(v, "id")
@@ -626,6 +647,8 @@ handle :: proc(s: ^Server, v: json.Value) {
 		caps := obj(result, "capabilities")
 		s.utf16 = str(obj(caps, "positionEncoding")) != "utf-8"
 		s.can_format = truthy(obj(caps, "documentFormattingProvider"))
+		s.can_symbols = truthy(obj(caps, "workspaceSymbolProvider"))
+		s.can_resolve = truthy(obj(obj(caps, "codeActionProvider"), "resolveProvider"))
 		stp := obj(caps, "semanticTokensProvider")
 		s.can_tokens = truthy(obj(stp, "full"))
 		s.can_inlay = truthy(obj(caps, "inlayHintProvider"))
@@ -687,11 +710,13 @@ handle :: proc(s: ^Server, v: json.Value) {
 				c.insert = strings.clone(str(obj(te, "newText")))
 			}
 			if c.insert == "" do c.insert = strings.clone(c.label)
+			c.snippet = num(obj(it, "insertTextFormat")) == 2 && strings.contains_any(c.insert, "$\\")
 			if c.filter == "" do c.filter = c.label
 			if c.sort == "" do c.sort = c.label
 			append(&list, c)
 		}
 		slice.sort_by(list[:], proc(x, y: Completion_Item) -> bool {return x.sort < y.sort})
+		snippet_items(b, &list)
 		set_completions(list)
 	case .Hover:
 		sb := strings.builder_make(context.temp_allocator)
@@ -749,6 +774,26 @@ handle :: proc(s: ^Server, v: json.Value) {
 		items := make([dynamic]Pick)
 		add_symbols(s, b, result, 0, &items)
 		picker_open(.List, "シンボル", items)
+	case .Resolve:
+		if obj(v, "error") != nil || result == nil do toast("このコードアクションは実行できませんでした")
+		else do lsp_run_action(s, string(json.marshal(result, allocator = context.temp_allocator) or_else nil), resolved = true)
+	case .Workspace_Symbols:
+		if app.mode != .Picker || app.pick_kind != .Symbols || app.search_due != 0 do return // closed, or typed on
+		for p in app.picks {delete(p.label); delete(p.detail); delete(p.path)}
+		clear(&app.picks)
+		clear(&app.hits)
+		app.sel_idx = 0
+		found, _ := result.(json.Array)
+		for y in found[:min(len(found), 500)] {
+			loc := obj(y, "location")
+			path := uri_path(str(obj(loc, "uri")))
+			if path == "" do continue
+			start := obj(obj(loc, "range"), "start")
+			where_ := rel_path(path)
+			if c := str(obj(y, "containerName")); c != "" do where_ = fmt.tprintf("%s · %s", c, where_)
+			append(&app.picks, Pick{label = strings.clone(str(obj(y, "name"))), detail = strings.clone(where_), path = strings.clone(path), line = num(obj(start, "line")), char = num(obj(start, "character")), utf16 = s.utf16})
+		}
+		for _, i in app.picks do append(&app.hits, i)
 	case .Outline:
 		outline.pending = false
 		b := req.buf

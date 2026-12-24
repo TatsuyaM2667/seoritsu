@@ -76,6 +76,9 @@ Buffer :: struct {
 	folds:           [dynamic]Fold,
 	disp:            [dynamic]Disp_Row,
 	disp_key:        Disp_Key,
+	view:            ^Tab_View, // not a file: a diff, a picture… (views.odin)
+	snip:            [dynamic]Snip_Stop, // places of a snippet still to fill in
+	snip_n:          int, // the current one
 }
 
 Change :: struct {
@@ -283,6 +286,7 @@ replace :: proc(b: ^Buffer, a, z: Pos, text: string, record := true, merge := fa
 		d.a = shift_pos(d.a, a, z, end)
 		d.b = shift_pos(d.b, a, z, end)
 	}
+	if len(b.snip) > 0 do snippet_edit(b, a, z, end)
 	for &c, i in b.carets do if i != b.active_caret {
 		c[0] = shift_pos(c[0], a, z, end)
 		c[1] = shift_pos(c[1], a, z, end)
@@ -298,6 +302,7 @@ undo :: proc(b: ^Buffer, redo := false) {
 	from, to := &b.undo, &b.redo
 	if redo do from, to = &b.redo, &b.undo
 	if len(from) == 0 do return
+	clear(&b.snip)
 	g := from[len(from) - 1].group
 	for len(from) > 0 && from[len(from) - 1].group == g {
 		e := pop(from)

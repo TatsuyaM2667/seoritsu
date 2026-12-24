@@ -239,6 +239,6 @@ ui_button :: proc(x, y: f32, label: string, run: proc(), primary := false, w: f3
 		tx += 18 * S
 	}
 	text(tx, bl, label, size, c)
-	if enabled do append(&status_buttons, Ui_Button{r, run})
+	if enabled do append(&status_buttons, Ui_Button{r, run, 0})
 	return w
 }

@@ -21,6 +21,7 @@ pkgbase = seoritsu-git
 	optdepends = ripgrep: search and replace in the whole project
 	optdepends = git: change marks, git panel, blame
 	optdepends = kuraokami-git: default terminal
+	optdepends = librsvg: SVG preview
 	optdepends = github-cli: GitHub login, creating and cloning repositories
 	optdepends = nodejs: GitHub Copilot, Prettier, language servers written in JavaScript
 	optdepends = npm: installing them from the editor

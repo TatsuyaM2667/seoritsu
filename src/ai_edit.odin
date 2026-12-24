@@ -153,7 +153,7 @@ ai_apply :: proc(answer: string) -> string {
 	if len(edits) == 0 do return ""
 	for u in ai_undo do delete(u.path)
 	clear(&ai_undo)
-	keep, panel := cur_buf(), app.panel_on
+	keep, panel := cur_tab(), app.panel_on
 	app.panel_on = false // don't expand the tree for every file
 	done := 0
 	sb := strings.builder_make(context.temp_allocator)

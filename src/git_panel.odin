@@ -493,7 +493,11 @@ git_more_menu :: proc() {
 	menu_open(app.mx, app.my, {
 		cmd_item("git: リモートを確認 (フェッチ)"),
 		cmd_item("git: プルして統合 (マージ)"),
-		cmd_item("ブランチを切り替え", sep = true),
+		cmd_item("git: コミットの履歴", sep = true),
+		cmd_item("ブランチを切り替え"),
+		cmd_item("git: 変更を退避 (stash)", sep = true),
+		cmd_item("git: 退避した変更を戻す"),
+		cmd_item("git: 最後のコミットに加える (amend)"),
 		cmd_item("git: 最後のコミットを取り消す"),
 		cmd_item("GitHub: プルリクエストを作る", sep = true),
 		cmd_item("GitHub: ブラウザで開く"),
@@ -506,7 +510,9 @@ git_file_menu :: proc(x, y: f32, i: int) {
 	if i < 0 || i >= len(rows) || rows[i].kind != .File do return
 	app.panel_sel = i
 	menu_open(x, y, {
-		{label = "開く", run = proc() {if r := git_rows(); app.panel_sel < len(r) do git_row_open(r[app.panel_sel])}},
+		{label = "差分を見る", key = "Enter", run = proc() {if r := git_rows(); app.panel_sel < len(r) do git_row_diff(r[app.panel_sel])}},
+		{label = "ファイルを開く", key = "O", run = proc() {if r := git_rows(); app.panel_sel < len(r) do git_row_open(r[app.panel_sel])}},
+		{label = "このファイルの履歴", run = proc() {hist_open(menu.path)}},
 		{label = "ステージから外す" if rows[i].staged else "ステージする", key = "Space", run = proc() {if r := git_rows(); app.panel_sel < len(r) do git_toggle_stage(r[app.panel_sel])}},
 		{label = "変更を破棄 (ゴミ箱へ)", run = proc() {if r := git_rows(); app.panel_sel < len(r) do git_discard(menu.path, r[app.panel_sel].staged)}, sep = true},
 	}, git_changes[rows[i].change].path)
@@ -523,10 +529,10 @@ git_panel_click :: proc(x, y: f32) {
 	if git_branch == "" || i < 0 || i >= len(rows) do return
 	app.panel_sel = i
 	if x > app.panel.x + app.panel.w - 34 * app.S do git_toggle_stage(rows[i])
-	else do git_row_open(rows[i])
+	else do git_row_diff(rows[i])
 }
 
-// ↑↓ move, Space stages / unstages, Enter opens, c commits, p pushes.
+// ↑↓ move, Space stages / unstages, Enter shows the diff, o opens the file, c commits, p pushes.
 git_panel_key :: proc(ev: Ev) {
 	rows := git_rows()
 	app.panel_sel = clamp(app.panel_sel, 0, len(rows) - 1)
@@ -537,7 +543,8 @@ git_panel_key :: proc(ev: Ev) {
 	case ' ': git_toggle_stage(rows[app.panel_sel])
 	case 'c': git_commit_prompt()
 	case 'p': git_push()
-	case K_RETURN, K_KP_ENTER: git_row_open(rows[app.panel_sel])
+	case K_RETURN, K_KP_ENTER: git_row_diff(rows[app.panel_sel])
+	case 'o': git_row_open(rows[app.panel_sel])
 	}
 	panel_scroll_to_sel(git_top)
 }
@@ -595,7 +602,7 @@ draw_git_panel :: proc() {
 	hint := git_default_msg() if len(git_changes) > 0 else "コミットメッセージ"
 	text(field.x + 10 * S, baseline(field, small), git_msg if git_msg != "" else hint, small, col("text") if git_msg != "" else col("text.placeholder"))
 	set_clip(r)
-	append(&status_buttons, Ui_Button{field, git_message_prompt})
+	append(&status_buttons, Ui_Button{field, git_message_prompt, 0})
 	y += 36 * S
 
 	rows := git_rows()

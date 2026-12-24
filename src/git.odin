@@ -12,6 +12,7 @@ import "core:time"
 Git_Change :: struct {
 	path: string, // absolute
 	x, y: u8, // porcelain status: index, worktree
+	old:  string, // its name before a staged rename
 }
 git_changes: [dynamic]Git_Change // filled by git_status_refresh
 
@@ -82,6 +83,18 @@ git_row_open :: proc(row: Git_Row) {
 			scroll_center(b, b.cur)
 		}
 	}
+}
+
+// The change of one row side by side; what has no diff (a conflict, a folder) is opened.
+git_row_diff :: proc(row: Git_Row) {
+	if row.kind != .File do return
+	c := git_changes[row.change]
+	if git_conflicted(c) || os.is_dir(c.path) {
+		git_row_open(row)
+		return
+	}
+	if row.staged do diff_open(c.path, "HEAD", ":0", c.old)
+	else do diff_open(c.path, ":0", "")
 }
 
 // ---------------------------------------------------------------------------

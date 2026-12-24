@@ -138,6 +138,14 @@ panel_menu :: proc(x, y: f32, row: int) {
 }
 
 tab_menu :: proc(x, y: f32, tab: int) {
+	if app.bufs[tab].view != nil { // not a file: nothing to copy or show elsewhere
+		menu_open(x, y, {
+			{label = "閉じる", key = "Ctrl+W", run = proc() {close_tab(menu.tab)}},
+			{label = "ほかのタブを閉じる", run = proc() {close_tabs(proc(i: int) -> bool {return i != menu.tab})}},
+			{label = "すべて閉じる", run = proc() {close_tabs(proc(i: int) -> bool {return true})}},
+		}, "", tab)
+		return
+	}
 	menu_open(x, y, {
 		{label = "閉じる", key = "Ctrl+W", run = proc() {close_tab(menu.tab)}},
 		{label = "ほかのタブを閉じる", run = proc() {close_tabs(proc(i: int) -> bool {return i != menu.tab})}},
@@ -163,6 +171,8 @@ editor_menu :: proc(x, y: f32) {
 		cmd_item("貼り付け"),
 		cmd_item("行コメントの切替", sep = true),
 		cmd_item("git: この変更を元に戻す"),
+		cmd_item("git: このファイルの差分"),
+		cmd_item("git: このファイルの履歴"),
 		cmd_item("折りたたむ"),
 		cmd_item("展開する"),
 		{label = "プロジェクトパネルで表示", run = proc() {app.panel_on, app.panel_mode = true, .Files; panel_reveal(menu.path)}, sep = true},
@@ -237,8 +247,10 @@ spawn_detached :: proc(args: []string, cwd: string) {
 Ui_Button :: struct {
 	r:   Rect,
 	run: proc(),
+	arg: int, // which one, for buttons made in a loop: `run` reads it from ui_arg
 }
 status_buttons: [dynamic]Ui_Button
+ui_arg: int
 
 // Draws an icon (+ optional label) button at x; returns its width.
 status_button :: proc(x: f32, icon: rune, label: string, c: Color, run: proc(), right := false) -> f32 {
@@ -256,12 +268,13 @@ status_button :: proc(x: f32, icon: rune, label: string, c: Color, run: proc(), 
 		tx += 18 * S
 	}
 	if label != "" do text(tx, bl, label, sz, col("text.muted"))
-	append(&status_buttons, Ui_Button{br, run})
+	append(&status_buttons, Ui_Button{br, run, 0})
 	return w
 }
 
 status_click :: proc(x, y: f32) -> bool {
 	for bt in status_buttons do if contains(bt.r, x, y) {
+		ui_arg = bt.arg
 		bt.run()
 		return true
 	}

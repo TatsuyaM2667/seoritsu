@@ -74,7 +74,7 @@ draw_panel_tabs :: proc() {
 		if m == .Outline do run = proc() {app.panel_mode = .Outline; app.panel_scroll = 0}
 		if m == .Git do run = proc() {if app.panel_mode != .Git do git_panel_toggle()}
 		if m == .AI do run = ai_show
-		append(&status_buttons, Ui_Button{br, run})
+		append(&status_buttons, Ui_Button{br, run, 0})
 		x += w + 2 * S
 	}
 	fill({r.x, r.y + PANEL_TABS * S - 1, r.w - 1, 1}, col("border.variant"))

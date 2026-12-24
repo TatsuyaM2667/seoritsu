@@ -85,6 +85,18 @@ COMMANDS := [?]Cmd {
 	{"git: 次の変更へ", K_F7, {}, proc(b: ^Buffer) {goto_change(b, 1)}, true},
 	{"git: 前の変更へ", K_F7, {.Shift}, proc(b: ^Buffer) {goto_change(b, -1)}, true},
 	{"git: 変更前を表示", 0, {}, proc(b: ^Buffer) {git_show_old(b)}, true},
+	{"git: このファイルの差分", 'd', {.Ctrl, .Alt}, proc(b: ^Buffer) {diff_file(b.path)}, true},
+	{"git: このファイルの履歴", 0, {}, proc(b: ^Buffer) {hist_open(b.path)}, true},
+	{"git: コミットの履歴", 'h', {.Ctrl, .Alt}, proc(b: ^Buffer) {hist_open()}, false},
+	{"git: 最後のコミットに加える (amend)", 0, {}, proc(b: ^Buffer) {git_amend()}, false},
+	{"git: 変更を退避 (stash)", 0, {}, proc(b: ^Buffer) {git_stash()}, false},
+	{"git: 退避した変更を戻す", 0, {}, proc(b: ^Buffer) {git_stash_pop()}, false},
+	{"実行 (前と同じもの)", K_F5, {}, proc(b: ^Buffer) {task_again()}, false},
+	{"実行するものを選ぶ", K_F5, {.Shift}, proc(b: ^Buffer) {task_picker()}, false},
+	{"設定", ',', {.Ctrl}, proc(b: ^Buffer) {settings_open()}, false},
+	{"プレビュー (Markdown / SVG)", 'v', {.Ctrl, .Shift}, proc(b: ^Buffer) {preview_open(b)}, true},
+	{"この言語のスニペットを編集", 0, {}, proc(b: ^Buffer) {snippets_edit()}, true},
+	{"見出しの固定表示の切替", 0, {}, proc(b: ^Buffer) {app.sticky = !app.sticky}, false},
 	{"git: この行の blame", 0, {}, proc(b: ^Buffer) {git_blame_line(b)}, true},
 	{"Copilot: 有効にする / ログイン", 0, {}, proc(b: ^Buffer) {copilot_login()}, false},
 	{"Copilot: 無効にする", 0, {}, proc(b: ^Buffer) {copilot_disable()}, false},
@@ -151,6 +163,7 @@ COMMANDS := [?]Cmd {
 	{"シンボルの名前を変更", K_F2_, {}, proc(b: ^Buffer) {start_input(b, .Rename)}, true},
 	{"コードアクション", '.', {.Ctrl}, proc(b: ^Buffer) {if !lsp_code_actions(b) do no_server()}, true},
 	{"ファイル内のシンボル", 'o', {.Ctrl, .Shift}, proc(b: ^Buffer) {if !lsp_symbols(b) do no_server()}, true},
+	{"プロジェクト内のシンボル", 't', {.Ctrl}, proc(b: ^Buffer) {picker_open(.Symbols, "プロジェクト内のシンボルを検索…", make([dynamic]Pick))}, false},
 	{"診断の一覧", 'm', {.Ctrl, .Shift}, proc(b: ^Buffer) {diagnostics_picker(b)}, true},
 	{"次の診断へ", K_F8, {}, proc(b: ^Buffer) {goto_diag(b, 1)}, true},
 	{"前の診断へ", K_F8, {.Shift}, proc(b: ^Buffer) {goto_diag(b, -1)}, true},
@@ -174,6 +187,7 @@ key_label :: proc(c: Cmd) -> string {
 	case K_LEFT: strings.write_string(&sb, "←")
 	case K_RIGHT: strings.write_string(&sb, "→")
 	case K_F3: strings.write_string(&sb, "F3")
+	case K_F5: strings.write_string(&sb, "F5")
 	case K_F7: strings.write_string(&sb, "F7")
 	case K_F8: strings.write_string(&sb, "F8")
 	case K_F12: strings.write_string(&sb, "F12")
@@ -227,6 +241,7 @@ on_key :: proc(ev: Ev) {
 	// Tab takes Copilot's gray text, Enter the completion list's entry
 	if ev.key == K_TAB && ev.mods == {} && app.mode == .Edit && !app.panel_focus && copilot_accept(b) do return
 	// popups that eat keys first
+	if v := cur_view(); v != nil && app.mode == .Edit && !app.panel_focus && view_key(v, ev) do return
 	if app.mode == .Edit && app.comp_on && b != nil {
 		n := len(app.shown)
 		switch ev.key {
@@ -235,6 +250,9 @@ on_key :: proc(ev: Ev) {
 		case K_RETURN, K_KP_ENTER, K_TAB: accept_completion(b); return
 		case K_ESCAPE: app.comp_on = false; return
 		}
+	}
+	if b != nil && app.mode == .Edit && !app.panel_focus && len(b.snip) > 0 && (ev.key == K_TAB || ev.key == K_ISO_LEFT_TAB) && .Ctrl not_in ev.mods {
+		if snippet_next(b, -1 if ev.key == K_ISO_LEFT_TAB || .Shift in ev.mods else 1) do return
 	}
 	mods := ev.mods
 	for c in COMMANDS {
@@ -262,6 +280,7 @@ on_key :: proc(ev: Ev) {
 		if len(b.extra) > 0 do clear(&b.extra)
 		else do b.anchor = b.cur
 		app.sig = ""
+		clear(&b.snip)
 		copilot_clear()
 	case K_LEFT, K_RIGHT, K_UP, K_DOWN, K_PAGEUP, K_PAGEDOWN, K_HOME, K_END, K_BACKSPACE, K_DELETE, K_RETURN, K_KP_ENTER, K_TAB, K_ISO_LEFT_TAB:
 		if len(b.extra) > 0 do b.want_x = -1

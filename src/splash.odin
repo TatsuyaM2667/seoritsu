@@ -54,7 +54,6 @@ io :: proc(s, start, dur: f32) -> f32 {
 @(private = "file")
 fade :: proc(c: Color, a: f32) -> Color {return {c.r, c.g, c.b, u8(clamp(a, 0, 1) * 255)}}
 
-@(private = "file")
 mix :: proc(a, b: Color, t: f32) -> Color {
 	o: Color = 255
 	for i in 0 ..< 3 do o[i] = u8(f32(a[i]) * (1 - t) + f32(b[i]) * t)

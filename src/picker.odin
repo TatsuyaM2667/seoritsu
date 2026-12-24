@@ -10,7 +10,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 
-Picker_Kind :: enum {Files, Commands, List, Search, Actions, Terminal, Projects, Branches, AI, Publish, Clone, Theme}
+Picker_Kind :: enum {Files, Commands, List, Search, Actions, Terminal, Projects, Branches, AI, Publish, Clone, Theme, Task, Symbols}
 
 Pick :: struct {
 	label, detail, path: string,
@@ -45,7 +45,7 @@ picker_open :: proc(kind: Picker_Kind, title: string, items: [dynamic]Pick) {
 }
 
 refilter_picker :: proc() {
-	if app.pick_kind == .Search {
+	if app.pick_kind == .Search || app.pick_kind == .Symbols {
 		app.search_due = ticks_ms() + 120 // run rg once typing pauses
 		return
 	}
@@ -74,7 +74,7 @@ picker_choose :: proc(row: int) {
 		open_file(filepath.join({project_root, p.path}, context.temp_allocator) or_else p.path)
 	case .Commands:
 		run_cmd(COMMANDS[p.cmd])
-	case .List, .Search:
+	case .List, .Search, .Symbols:
 		goto_location(p.path, p.line, p.char, p.utf16)
 	case .Actions:
 		lsp_run_action(p.server, p.raw)
@@ -92,6 +92,8 @@ picker_choose :: proc(row: int) {
 		git_clone(p.path)
 	case .Theme:
 		theme_set(p.path)
+	case .Task:
+		task_choose(p)
 	}
 }
 
@@ -125,6 +127,10 @@ open_search :: proc() {
 run_search :: proc() {
 	app.search_due = 0
 	q := string(app.input[:])
+	if app.pick_kind == .Symbols {
+		lsp_workspace_symbols(q)
+		return
+	}
 	for p in app.picks {delete(p.label); delete(p.detail); delete(p.path)}
 	clear(&app.picks)
 	clear(&app.hits)

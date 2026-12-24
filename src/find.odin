@@ -267,7 +267,7 @@ project_replace :: proc(pat, with: string) {
 		toast(fmt.tprintf("%d ファイルに一致します。一度に置換できるのは %d ファイルまでです", len(files), MAX_REPLACE_FILES))
 		return
 	}
-	keep, panel := cur_buf(), app.panel_on
+	keep, panel := cur_tab(), app.panel_on
 	app.panel_on = false // don't expand the tree for every file
 	total, changed := 0, 0
 	for f in files {
@@ -317,7 +317,7 @@ draw_find_toggles :: proc(x: f32, row: Rect) -> f32 {
 		if on do rrect(br, 4 * S, col("element.selected"))
 		else if contains(br, app.mx, app.my) do rrect(br, 4 * S, col("element.hover"))
 		text(br.x + (w - f32(text_width(label, sz, true))) / 2, baseline(row, sz), label, sz, col("text.accent") if on else col("text.muted"))
-		append(&status_buttons, Ui_Button{br, run})
+		append(&status_buttons, Ui_Button{br, run, 0})
 		return br.x - 2 * S
 	}
 	x = toggle(x, row, ".*", find_opt.regex, sz, proc() {find_toggle_key({key = 'r', mods = {.Alt}})})

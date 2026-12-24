@@ -4,8 +4,10 @@ package main
 // a line (no table, no cost). Otherwise b.disp lists (line, first byte) per row; folded
 // lines have no row, a wrapped line has several. scroll_y counts rows.
 
+import "core:fmt"
 import "core:math"
 import "core:slice"
+import "core:strings"
 
 Disp_Row :: struct {
 	line, c0: i32,
@@ -158,6 +160,64 @@ indent_w :: proc(b: ^Buffer, l: int) -> (w: int, blank: bool) {
 		}
 	}
 	return w, true
+}
+
+STICKY_MAX :: 4
+
+// The lines that open the blocks around line l, outermost first.
+sticky_above :: proc(b: ^Buffer, l: int) -> []int {
+	if !app.sticky do return nil
+	out := make([dynamic]int, context.temp_allocator)
+	at := l
+	w, blank := indent_w(b, at)
+	for blank && at + 1 < len(b.lines) && at < l + 50 {
+		at += 1
+		w, blank = indent_w(b, at)
+	}
+	for k := l - 1; k >= 0 && w > 0 && l - k < 5000; k -= 1 {
+		kw, kb := indent_w(b, k)
+		if kb || kw >= w || strings.trim_space(line_str(b, k)) == "{" do continue // a brace alone: its line is the one above
+		w = kw
+		inject_at(&out, 0, k)
+	}
+	return out[:min(len(out), STICKY_MAX)]
+}
+
+// What stays at the top: as many headers as the first line below them needs.
+sticky_lines :: proc(b: ^Buffer) -> []int {
+	first := int(b.scroll_y)
+	if !app.sticky || first == 0 do return nil
+	for n in 0 ..= STICKY_MAX {
+		l, _, _ := row_info(b, first + n)
+		if above := sticky_above(b, l); len(above) <= n do return above
+	}
+	return nil
+}
+
+draw_sticky :: proc(b: ^Buffer) {
+	S := app.S
+	lines := sticky_lines(b)
+	if len(lines) == 0 || f32(len(lines) * 3) > rows() do return
+	w := app.text.x + app.text.w - app.editor.x
+	for l, k in lines {
+		row := Rect{app.editor.x, app.editor.y + f32(k) * app.line_h, w, app.line_h}
+		fill(row, with_alpha(col("elevated_surface.background"), 255)) // the code scrolls below it
+		if contains(row, app.mx, app.my) do fill(row, col("element.hover"))
+		by := baseline(row, app.fs, false)
+		num := fmt.tprint(l + 1)
+		text(app.gutter.x + app.gutter.w - 3 * app.cell_w - f32(text_width(num, app.fs, false)), by, num, app.fs, col("editor.line_number"), false)
+		set_clip({app.text.x, row.y, app.text.w, row.h})
+		ts_prepare(b, l, l + 1)
+		draw_code_line(b, l, app.text.x - b.scroll_x, by)
+		reset_clip()
+		click_area(row, app.editor, proc() {
+			if b := cur_buf(); b != nil {
+				clear(&b.extra)
+				go(b, {ui_arg, len(indent_of(b, ui_arg))}, false)
+			}
+		}, l)
+	}
+	fill({app.editor.x, app.editor.y + f32(len(lines)) * app.line_h, w, max(S, 1)}, col("border"))
 }
 
 // Lines below l that are indented deeper than l (blank lines inside count, trailing ones don't).

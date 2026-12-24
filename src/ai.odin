@@ -581,7 +581,7 @@ ai_draw :: proc() {
 	info := AI_INFO[ai.kind]
 	button :: proc(r: Rect, run: proc()) {
 		if contains(r, app.mx, app.my) do rrect(r, 5 * app.S, col("element.hover"))
-		append(&status_buttons, Ui_Button{r, run})
+		append(&status_buttons, Ui_Button{r, run, 0})
 	}
 	bl := baseline(bar, small)
 	tw := f32(text_width(info.title, small, true))
@@ -597,5 +597,5 @@ ai_draw :: proc() {
 	rrect(field, 6 * S, col("element.hover") if contains(field, app.mx, app.my) else col("editor.background"))
 	rrect(field, 6 * S, col("border.variant"), max(S, 1))
 	text(field.x + 10 * S, baseline(field, small), "クリックで停止" if ai.busy else "質問を入力…", small, col("text.muted"))
-	append(&status_buttons, Ui_Button{field, ai_stop if ai.busy else ai_prompt})
+	append(&status_buttons, Ui_Button{field, ai_stop if ai.busy else ai_prompt, 0})
 }

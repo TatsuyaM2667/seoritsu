@@ -148,6 +148,7 @@ git_panel :: proc(t: ^testing.T) {
 	os.set_env("XDG_STATE_HOME", pj(dir, ".git/state"))
 	project_root, git_branch = dir, ""
 	git_status, git_changes = nil, nil
+	app.bufs, app.active, panes = nil, 0, nil // git_status_refresh looks at the open tabs
 	write :: proc(p, s: string) {_ = os.write_entire_file(p, transmute([]u8)s)}
 	write(pj(dir, "a.txt"), "one\ntwo\nthree\n")
 	git_run("init", "-q")

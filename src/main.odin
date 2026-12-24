@@ -78,6 +78,8 @@ app: struct {
 	minimap:                 bool,
 	text_focus:              bool, // this pane's caret is the live one (set per pane while drawing)
 	wrap:                    bool, // soft wrap (Zed's soft_wrap, Alt+Z)
+	sticky:                  bool, // headers of the enclosing blocks stay at the top
+	blame:                   bool, // who wrote the caret's line, behind it
 	minimap_drag:            bool,
 	session_dirty:           bool,
 	close_armed:             ^Buffer,
@@ -88,7 +90,11 @@ SKIP_DIRS :: []string{".git", "node_modules", "target", "zig-cache", ".zig-cache
 // ---------------------------------------------------------------------------
 // Callbacks used by the LSP client
 
-cur_buf :: proc() -> ^Buffer {return app.bufs[app.active] if app.active < len(app.bufs) else nil}
+// The file being edited; nil on the start screen and in tabs that are not files (views.odin).
+cur_buf :: proc() -> ^Buffer {
+	b := cur_tab()
+	return b if b != nil && b.view == nil else nil
+}
 
 buffer_alive :: proc(b: ^Buffer) -> bool {return slice.contains(all_bufs(), b)}
 
@@ -144,6 +150,7 @@ finish_save :: proc(b: ^Buffer) {
 		lsp_saved(b)
 		git_refresh(b)
 		git_status_refresh()
+		if strings.contains(b.path, "/snippets/") do snippets_forget()
 	} else {
 		toast(fmt.tprintf("保存できませんでした: %s", b.path))
 	}
@@ -154,7 +161,7 @@ finish_save :: proc(b: ^Buffer) {
 
 open_file :: proc(path: string) -> ^Buffer {
 	abs, _ := filepath.abs(path, context.temp_allocator)
-	for b, i in app.bufs do if b.path == abs {
+	for b, i in app.bufs do if b.path == abs && b.view == nil {
 		app.active = i
 		if app.panel_on do panel_reveal(abs)
 		return b
@@ -164,6 +171,10 @@ open_file :: proc(path: string) -> ^Buffer {
 		app.active = len(app.bufs) - 1
 		if app.panel_on do panel_reveal(abs)
 		return b
+	}
+	if is_picture(abs) && os.exists(abs) {
+		picture_open(abs)
+		return nil
 	}
 	b, ok := buffer_load(abs)
 	if !ok {
@@ -187,10 +198,14 @@ close_tab :: proc(i: int) {
 		return
 	}
 	app.close_armed = nil
-	remember_closed(b)
-	if !open_elsewhere(b) do lsp_close(b)
-	delete_key(&app.saving, b)
+	if b.view != nil do view_free(b)
+	else {
+		remember_closed(b)
+		if !open_elsewhere(b) do lsp_close(b)
+		delete_key(&app.saving, b)
+	}
 	ordered_remove(&app.bufs, i)
+	if i < app.active do app.active -= 1 // the tab in front stays in front
 	if app.active >= len(app.bufs) do app.active = max(len(app.bufs) - 1, 0)
 	close_pane_if_empty()
 	app.comp_on = false
@@ -336,7 +351,7 @@ pos_at :: proc(b: ^Buffer, x, y: f32) -> Pos {
 ensure_visible :: proc(b: ^Buffer) {
 	unfold_at(b, b.cur) // a caret never hides inside a fold
 	l := f32(row_of(b, b.cur))
-	if l < b.scroll_y do b.scroll_y = l
+	if head := f32(len(sticky_above(b, b.cur.line))); l < b.scroll_y + head do b.scroll_y = max(l - head, 0) // not behind the headers
 	if l > b.scroll_y + rows() - 2 do b.scroll_y = l - rows() + 2
 	if app.wrap {
 		b.scroll_x = 0
@@ -538,8 +553,10 @@ comp_text: string
 
 accept_completion :: proc(b: ^Buffer) {
 	c := app.comps[app.shown[app.comp_sel]]
+	plain := c.insert
+	if c.snippet && len(b.extra) > 0 do plain, _ = snippet_parse(c.insert, nil) // several carets: no places to jump to
 	if len(b.extra) > 0 { // every caret completes its own word with the same item
-		comp_text = c.insert
+		comp_text = plain
 		each_caret(b, proc(b: ^Buffer) {
 			a, _ := word_at(b, b.cur)
 			if a.line != b.cur.line || a.col > b.cur.col do a = b.cur
@@ -554,8 +571,9 @@ accept_completion :: proc(b: ^Buffer) {
 		a = c.a
 		z = Pos{b.cur.line, max(c.z.col, b.cur.col)}
 	}
-	go(b, replace(b, a, z, c.insert), false)
 	app.comp_on = false
+	if c.snippet do snippet_insert(b, a, z, c.insert)
+	else do go(b, replace(b, a, z, c.insert), false)
 }
 
 delete_line :: proc(b: ^Buffer) {
@@ -571,6 +589,7 @@ delete_line :: proc(b: ^Buffer) {
 }
 
 wheel_scroll :: proc(ev: Ev) {
+	if v := cur_view(); v != nil do view_wheel(v, ev)
 	b := cur_buf()
 	if b == nil do return
 	if .Shift in ev.mods do b.scroll_x = max(b.scroll_x - ev.wheel * 6 * app.cell_w, 0)
@@ -623,7 +642,6 @@ on_mouse :: proc(ev: Ev) {
 			return
 		}
 		if ev.button == 1 && activity_click(x, y) do return
-		if cur_buf() == nil && ev.button == 1 && status_click(x, y) do return
 		if len(panes) > 0 && app.mode == .Edit && y > app.titlebar.h && y < app.status.y && !(app.panel_on && contains(app.panel, x, y)) && !(term_on() && contains(term.rect, x, y)) {
 			if i := pane_at(x); i != pane_i {
 				focus_pane(i)
@@ -913,6 +931,10 @@ diag_color :: proc(sev: int) -> Color {
 
 draw_editor :: proc() {
 	S := app.S
+	if v := cur_view(); v != nil {
+		draw_view(v)
+		return
+	}
 	fill(app.gutter, col("editor.gutter.background"))
 	fill({app.gutter.x + app.gutter.w, app.editor.y, app.editor.w - app.gutter.w, app.editor.h}, col("editor.background"))
 	b := cur_buf()
@@ -1114,6 +1136,9 @@ draw_editor :: proc() {
 				text(tx + max(x, x1) + 3 * app.cell_w, by, msg, app.fs, with_alpha(c, 170), false)
 			}
 		}
+		if app.blame && !shown_msg && !ghost_on && !app.wrap && tail && l == b.cur.line && app.text_focus && blame.buf == b && blame.line == l && blame.text != "" {
+			text(tx + max(x, x_in_line(b, l, len(s))) + 4 * app.cell_w, by, blame.text, app.ui - i32(S), col("text.placeholder"))
+		}
 	}
 	// cursor + IME preedit
 	if cr := row_of(b, b.cur); cr >= first && cr < first + nrows {
@@ -1139,6 +1164,7 @@ draw_editor :: proc() {
 		if app.text_focus && app.mode == .Edit do plat_text_input(true, {i32(cx / S), i32(cy / S), i32(2), i32(app.line_h / S)})
 	}
 	reset_clip()
+	draw_sticky(b)
 	draw_minimap(b)
 	// scrollbar
 	total := f32(total_rows) + rows() - 1
@@ -1167,7 +1193,8 @@ draw_tabbar :: proc() {
 		fill(tr, col("tab.active_background") if active else col("tab.inactive_background"))
 		if active do fill({x, r.y + r.h - 2 * S, w, 2 * S}, col("accent"))
 		g, gc := lang_glyph(b.path)
-		draw_glyph_c(x + 12 * S, baseline(tr, app.ui), g, app.ui, hex(gc))
+		if b.view != nil do draw_glyph_c(x + 12 * S, baseline(tr, app.ui), VIEW_ICONS[b.view.kind], app.ui, col("text.accent"))
+		else do draw_glyph_c(x + 12 * S, baseline(tr, app.ui), g, app.ui, hex(gc))
 		name := filepath.base(b.path)
 		text(x + 32 * S, baseline(tr, app.ui), name, app.ui, git_color(b.path, col("text") if active else col("text.muted")))
 		hot := contains(tr, app.mx, app.my)
@@ -1397,6 +1424,8 @@ dump_frame :: proc(path: string) {
 	_ = os.write_entire_file(path, buf)
 }
 
+dump_run: bool // debug run (SEORITSU_DUMP): writes no files
+
 main :: proc() {
 	zed_load()
 	if !font_init(zed.font_family) {
@@ -1409,7 +1438,6 @@ main :: proc() {
 	}
 	app.running, app.S = true, 1
 	app.panel_on = false
-	app.wrap = zed.soft_wrap
 	project_root = ""
 	open_list: [dynamic]string
 	for a in os.args[1:] {
@@ -1431,7 +1459,8 @@ main :: proc() {
 	copilot_start()
 
 	dump := os.get_env("SEORITSU_DUMP", context.allocator)
-	if dump != "" do zed.autosave = false // test runs must never write files
+	dump_run = dump != ""
+	if dump_run do zed.autosave = false // test runs must never write files
 	dump_cmd := os.get_env("SEORITSU_DUMP_CMD", context.allocator) // debug: run this command (palette name) after 2.5 s
 	dirty := true
 	for app.running && !plat_closed() {
@@ -1473,6 +1502,7 @@ main :: proc() {
 		}
 		if b := cur_buf(); b != nil && ts_update(b, 8) do dirty = true
 		copilot_tick()
+		blame_tick()
 		if dirty && plat_can_draw() {
 			buf, bw, bh := plat_begin()
 			if buf != nil {
@@ -1497,10 +1527,11 @@ main :: proc() {
 		job_fds(&fds)
 		if ai.busy do append(&fds, ai.fd)
 		timeout := -1
-		hover_wait := !app.hover_asked && contains(app.text, app.mx, app.my)
+		hover_wait := cur_buf() != nil && !app.hover_asked && contains(app.text, app.mx, app.my)
 		if hover_wait || app.toast != "" || len(app.saving) > 0 || len(jobs) > 0 || dump != "" || app.search_due != 0 do timeout = 100
 		if b := cur_buf(); b != nil && b.toks_due > 0 do timeout = 50
 		if b := cur_buf(); b != nil && app.panel_on && app.panel_mode == .Outline && (outline.buf != b || outline.version != b.version) do timeout = 100
+		if blame.due != 0 && (timeout < 0 || timeout > 100) do timeout = 100
 		if copilot.due != 0 do timeout = 30
 		if ai_animating() do timeout, dirty = 16, true
 		if b := cur_buf(); b != nil && b.ts_dirty do timeout = 0 // keep parsing in slices

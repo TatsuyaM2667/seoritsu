@@ -71,7 +71,9 @@ session_path :: proc() -> string {
 session_save :: proc() {
 	if project_root == "" do return
 	sb := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&sb, "%d\n", app.active)
+	active := app.active
+	for b in app.bufs[:min(app.active, len(app.bufs))] do if b.view != nil do active -= 1 // only files are listed
+	fmt.sbprintf(&sb, "%d\n", active)
 	for b in all_bufs() {
 		// line, col, scroll, folded header lines, path
 		fmt.sbprintf(&sb, "%d\t%d\t%d\t", b.cur.line, b.cur.col, int(b.scroll_y))
@@ -383,6 +385,7 @@ buffer_words :: proc(b: ^Buffer) -> bool {
 			i = j
 		}
 	}
+	snippet_items(b, &list)
 	if len(list) == 0 do return false
 	set_completions(list)
 	return true

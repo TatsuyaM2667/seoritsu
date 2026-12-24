@@ -187,7 +187,7 @@ draw_extensions :: proc() {
 	rrect(field, 6 * S, col("border"), max(S, 1))
 	draw_glyph_c(x + 10 * S, baseline(field, small), 0xf002, small, col("text.muted"))
 	text(x + 30 * S, baseline(field, small), ext.query if ext.query != "" else "拡張機能を検索…", small, col("text") if ext.query != "" else col("text.placeholder"))
-	append(&status_buttons, Ui_Button{field, ext_search_prompt})
+	append(&status_buttons, Ui_Button{field, ext_search_prompt, 0})
 	y += 36 * S
 	ui_button(x, y, "テーマを選ぶ…", theme_picker, w = w, icon = 0xf1fc)
 	y += 36 * S
@@ -220,7 +220,7 @@ draw_extensions :: proc() {
 		if !plain {
 			rrect(br, 5 * S, col("element.selected") if contains(br, app.mx, app.my) else col("element.hover"))
 			vis := Rect{br.x, max(br.y, area.y), br.w, br.y + br.h - max(br.y, area.y)}
-			if vis.h > 0 do append(&status_buttons, Ui_Button{vis, ext_action})
+			if vis.h > 0 do append(&status_buttons, Ui_Button{vis, ext_action, 0})
 		}
 		text(br.x + 8 * S, baseline(br, small), label, small, col("text.muted") if plain else col("text"))
 		set_clip({area.x, area.y, br.x - area.x - 6 * S, area.h})

@@ -43,7 +43,6 @@ zed: struct {
 	format_save:  bool,
 	inline_diag:  bool,
 	inlay_hints:  bool,
-	soft_wrap:    bool,
 }
 
 theme: map[string]Color
@@ -176,8 +175,7 @@ zed_load :: proc() {
 		zed.config = pj(flat, "config/zed", allocator = context.allocator)
 	}
 
-	zed.font_family, zed.font_size, zed.ui_font_size = "monospace", 15, 14
-	zed.autosave, zed.format_save, zed.inline_diag = false, true, true
+	zed.font_family, zed.format_save = "monospace", true
 
 	if data, err := os.read_entire_file(pj(zed.config, "settings.json"), context.allocator); err == nil {
 		// JSON5 accepts Zed's // comments and trailing commas
@@ -186,15 +184,8 @@ zed_load :: proc() {
 	}
 	s := zed.settings
 	if f := str(obj(s, "buffer_font_family")); f != "" do zed.font_family = f
-	if f, ok := obj(s, "buffer_font_size").(json.Float); ok do zed.font_size = i32(f)
-	if f, ok := obj(s, "ui_font_size").(json.Float); ok do zed.ui_font_size = i32(f)
-	if a := obj(s, "autosave"); a != nil do zed.autosave = str(a) != "off"
 	if f := str(obj(s, "format_on_save")); f != "" do zed.format_save = f != "off"
-	if b, ok := obj(obj(obj(s, "diagnostics"), "inline"), "enabled").(json.Boolean); ok do zed.inline_diag = b
-	if b, ok := obj(obj(s, "inlay_hints"), "enabled").(json.Boolean); ok do zed.inlay_hints = b
-	switch str(obj(s, "soft_wrap")) {
-	case "editor_width", "bounded", "preferred_line_length": zed.soft_wrap = true
-	}
+	settings_load()
 
 	theme_load()
 	load_languages()
@@ -257,6 +248,7 @@ load_languages :: proc() {
 langs_reload :: proc() {
 	for b in all_bufs() do lsp_close(b) // while its language is still known
 	load_languages()
+	snippets_forget()
 	ts_forget_missing()
 	for b in all_bufs() {
 		b.lang = language_for(b.path)
@@ -648,7 +640,6 @@ find_in_path :: proc(name: string) -> string {
 	return ""
 }
 
-@(private = "file")
 is_exe :: proc(p: string) -> bool {
 	fi, err := os.stat(p, context.temp_allocator)
 	return err == nil && fi.type == .Regular && (fi.mode & {.Execute_User}) != {}
